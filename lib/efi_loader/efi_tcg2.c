@@ -1025,6 +1025,20 @@ static efi_status_t tcg2_measure_variable(struct udevice *dev, u32 pcr_index,
 #define TCG2_AUTHORITY_MAX	16
 static u8 tcg2_authority_seen[TCG2_AUTHORITY_MAX][TPM2_SHA256_DIGEST_SIZE];
 static int tcg2_authority_count;
+/* authorities of images loaded before the PCR 7 separator, logged after it */
+static struct {
+	u8 *sig;
+	size_t size;
+} tcg2_authority_pending[TCG2_AUTHORITY_MAX];
+static int tcg2_authority_npending;
+
+static efi_status_t tcg2_log_authority(struct udevice *dev, u8 *sig,
+				       size_t size)
+{
+	return tcg2_measure_variable(dev, 7, EV_EFI_VARIABLE_AUTHORITY, u"db",
+				     &efi_guid_image_security_database, size,
+				     sig);
+}
 
 /**
  * tcg2_measure_image_authority() - measure the db entry that authorised an image
@@ -1033,6 +1047,8 @@ static int tcg2_authority_count;
  * image, log the EFI_SIGNATURE_DATA (owner GUID + certificate or hash) of the
  * db entry that verified it as EV_EFI_VARIABLE_AUTHORITY in PCR 7, as a
  * UEFI_VARIABLE_DATA for db. Each distinct entry is measured only once.
+ * Images authorised before the first application starts (the boot option
+ * itself) are logged right after the PCR 7 separator, as the PFP orders it.
  *
  * @owner:	SignatureOwner of the db entry
  * @data:	SignatureData of the db entry
@@ -1045,6 +1061,7 @@ efi_status_t tcg2_measure_image_authority(const efi_guid_t *owner,
 {
 	struct udevice *dev;
 	u8 digest[TPM2_SHA256_DIGEST_SIZE];
+	size_t sig_size = sizeof(efi_guid_t) + size;
 	u8 *sig;
 	efi_status_t ret;
 	int i;
@@ -1055,13 +1072,13 @@ efi_status_t tcg2_measure_image_authority(const efi_guid_t *owner,
 	if (tcg2_platform_get_tpm2(&dev))
 		return EFI_SECURITY_VIOLATION;
 
-	sig = malloc(sizeof(efi_guid_t) + size);
+	sig = malloc(sig_size);
 	if (!sig)
 		return EFI_OUT_OF_RESOURCES;
 	guidcpy((efi_guid_t *)sig, owner);
 	memcpy(sig + sizeof(efi_guid_t), data, size);
 
-	sha256_csum_wd(sig, sizeof(efi_guid_t) + size, digest, SHA256_SUM_LEN);
+	sha256_csum_wd(sig, sig_size, digest, SHA256_SUM_LEN);
 	for (i = 0; i < tcg2_authority_count; i++) {
 		if (!memcmp(tcg2_authority_seen[i], digest, sizeof(digest))) {
 			free(sig);
@@ -1069,17 +1086,39 @@ efi_status_t tcg2_measure_image_authority(const efi_guid_t *owner,
 		}
 	}
 
-	ret = tcg2_measure_variable(dev, 7, EV_EFI_VARIABLE_AUTHORITY, u"db",
-				    &efi_guid_image_security_database,
-				    sizeof(efi_guid_t) + size, sig);
-	free(sig);
-	if (ret != EFI_SUCCESS)
-		return ret;
+	if (!tcg2_efi_app_invoked &&
+	    tcg2_authority_npending < TCG2_AUTHORITY_MAX) {
+		tcg2_authority_pending[tcg2_authority_npending].sig = sig;
+		tcg2_authority_pending[tcg2_authority_npending++].size =
+			sig_size;
+		ret = EFI_SUCCESS;
+	} else {
+		ret = tcg2_log_authority(dev, sig, sig_size);
+		free(sig);
+		if (ret != EFI_SUCCESS)
+			return ret;
+	}
 
 	if (tcg2_authority_count < TCG2_AUTHORITY_MAX)
 		memcpy(tcg2_authority_seen[tcg2_authority_count++], digest,
 		       sizeof(digest));
-	return EFI_SUCCESS;
+	return ret;
+}
+
+static efi_status_t tcg2_flush_pending_authority(struct udevice *dev)
+{
+	efi_status_t ret = EFI_SUCCESS;
+	int i;
+
+	for (i = 0; i < tcg2_authority_npending; i++) {
+		if (ret == EFI_SUCCESS)
+			ret = tcg2_log_authority(dev,
+						 tcg2_authority_pending[i].sig,
+						 tcg2_authority_pending[i].size);
+		free(tcg2_authority_pending[i].sig);
+	}
+	tcg2_authority_npending = 0;
+	return ret;
 }
 
 /**
@@ -1464,6 +1503,10 @@ efi_status_t efi_tcg2_measure_efi_app_invocation(struct efi_loaded_image_obj *ha
 		if (ret != EFI_SUCCESS)
 			goto out;
 	}
+
+	ret = tcg2_flush_pending_authority(dev);
+	if (ret != EFI_SUCCESS)
+		goto out;
 
 	tcg2_efi_app_invoked = true;
 out:

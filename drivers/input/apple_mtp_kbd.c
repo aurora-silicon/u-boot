@@ -415,6 +415,19 @@ static bool apple_mtp_kbd_t8142(struct udevice *dev)
 					   "apple,t8142-mtp");
 }
 
+/* Whether the OS adopts the keyboard's helper running, so U-Boot must
+ * not start and stop it (the kernel's apple,rtkit-keep-running binding).
+ */
+static bool apple_mtp_kbd_keep_running(struct udevice *dev)
+{
+	u32 phandle;
+
+	if (dev_read_u32(dev, "apple,helper-cpu", &phandle) < 0)
+		return false;
+	return ofnode_read_bool(ofnode_get_by_phandle(phandle),
+				"apple,rtkit-keep-running");
+}
+
 static int get_rtkit_helper(struct udevice *dev)
 {
 	struct apple_mtp_kbd_priv *priv = dev_get_priv(dev);
@@ -474,11 +487,15 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	 * untouched. An MTP handed to the OS halted (J604, J715) is left alone
 	 * too, and Linux wakes the T6050 MTP from the state iBoot left it in.
 	 * Leave the T6020 MTP to the OS too, since its 27.2 stub firmware
-	 * crashes on restart if U-Boot starts and stops the helper.
+	 * crashes on restart if U-Boot starts and stops the helper. An MTP
+	 * the OS adopts running (apple,rtkit-keep-running, e.g. the T6030 on
+	 * the 27.2 stub) is left to the OS the same way, gated by its DT
+	 * instead of the machine name.
 	 * J713 retains its running helper and replays discovery packets to
 	 * Linux at OS handoff.
 	 */
 	if (apple_mtp_kbd_t8142(dev) || apple_mtp_halted_for_os() ||
+	    apple_mtp_kbd_keep_running(dev) ||
 	    of_machine_is_compatible("apple,t6020") ||
 	    of_machine_is_compatible("apple,t6050"))
 		return -ENODEV;

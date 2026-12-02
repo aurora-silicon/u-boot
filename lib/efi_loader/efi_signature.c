@@ -196,9 +196,9 @@ static bool hash_algo_supported(const efi_guid_t guid)
  *
  * Return:	true if found, false if not
  */
-bool efi_signature_lookup_digest(struct efi_image_regions *regs,
-				 struct efi_signature_store *db,
-				 bool dbx)
+bool efi_signature_lookup_digest_auth(struct efi_image_regions *regs,
+				      struct efi_signature_store *db,
+				      bool dbx, struct efi_sig_data **auth)
 
 {
 	struct efi_signature_store *siglist;
@@ -253,6 +253,8 @@ bool efi_signature_lookup_digest(struct efi_image_regions *regs,
 			if (sig_data->size == len &&
 			    !memcmp(sig_data->data, hash, len)) {
 				found = true;
+				if (auth)
+					*auth = sig_data;
 				free(hash);
 				goto out;
 			}
@@ -267,6 +269,13 @@ out:
 	return found;
 }
 
+bool efi_signature_lookup_digest(struct efi_image_regions *regs,
+				 struct efi_signature_store *db,
+				 bool dbx)
+{
+	return efi_signature_lookup_digest_auth(regs, db, dbx, NULL);
+}
+
 /**
  * efi_lookup_certificate - find a certificate within db
  * @msg:	Signature
@@ -278,7 +287,8 @@ out:
  * Return:	true if found, false otherwise.
  */
 static bool efi_lookup_certificate(struct x509_certificate *cert,
-				   struct efi_signature_store *db)
+				   struct efi_signature_store *db,
+				   struct efi_sig_data **match)
 {
 	struct efi_signature_store *siglist;
 	struct efi_sig_data *sig_data;
@@ -333,6 +343,8 @@ static bool efi_lookup_certificate(struct x509_certificate *cert,
 
 			if (!memcmp(hash, hash_tmp, len)) {
 				found = true;
+				if (match)
+					*match = sig_data;
 				goto out;
 			}
 		}
@@ -358,7 +370,8 @@ out:
  */
 static bool efi_verify_certificate(struct x509_certificate *signer,
 				   struct efi_signature_store *db,
-				   struct x509_certificate **root)
+				   struct x509_certificate **root,
+				   struct efi_sig_data **match)
 {
 	struct efi_signature_store *siglist;
 	struct efi_sig_data *sig_data;
@@ -388,6 +401,8 @@ static bool efi_verify_certificate(struct x509_certificate *signer,
 							  signer->sig);
 			if (!ret) {
 				verified = true;
+				if (match)
+					*match = sig_data;
 				if (root)
 					*root = cert;
 				else
@@ -500,11 +515,13 @@ out:
  *
  * Return:	true if verification for all signatures passed, false otherwise
  */
-bool efi_signature_verify(struct efi_image_regions *regs,
-			  struct pkcs7_message *msg,
-			  struct efi_signature_store *db,
-			  struct efi_signature_store *dbx)
+bool efi_signature_verify_auth(struct efi_image_regions *regs,
+			       struct pkcs7_message *msg,
+			       struct efi_signature_store *db,
+			       struct efi_signature_store *dbx,
+			       struct efi_sig_data **auth)
 {
+	struct efi_sig_data *match = NULL;
 	struct pkcs7_signed_info *sinfo;
 	struct x509_certificate *signer, *root;
 	bool verified = false;
@@ -548,11 +565,13 @@ bool efi_signature_verify(struct efi_image_regions *regs,
 			goto out;
 
 		EFI_PRINT("Verifying last certificate in chain\n");
-		if (efi_lookup_certificate(signer, db))
+		match = NULL;
+		if (efi_lookup_certificate(signer, db, &match))
 			if (efi_signature_check_revocation(sinfo, signer, dbx))
 				break;
+		match = NULL;
 		if (!signer->self_signed &&
-		    efi_verify_certificate(signer, db, &root)) {
+		    efi_verify_certificate(signer, db, &root, &match)) {
 			bool check;
 
 			check = efi_signature_check_revocation(sinfo, root,
@@ -564,11 +583,22 @@ bool efi_signature_verify(struct efi_image_regions *regs,
 
 		EFI_PRINT("Certificate chain didn't reach trusted CA\n");
 	}
-	if (sinfo)
+	if (sinfo) {
 		verified = true;
+		if (auth)
+			*auth = match;
+	}
 out:
 	EFI_PRINT("%s: Exit, verified: %d\n", __func__, verified);
 	return verified;
+}
+
+bool efi_signature_verify(struct efi_image_regions *regs,
+			  struct pkcs7_message *msg,
+			  struct efi_signature_store *db,
+			  struct efi_signature_store *dbx)
+{
+	return efi_signature_verify_auth(regs, msg, db, dbx, NULL);
 }
 
 /**

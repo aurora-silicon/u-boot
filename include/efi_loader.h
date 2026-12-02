@@ -680,6 +680,9 @@ efi_status_t efi_tcg2_register(void);
 efi_status_t efi_riscv_register(void);
 /* Called by efi_init_obj_list() to do initial measurement */
 efi_status_t efi_tcg2_do_initial_measurement(void);
+/* measure the db entry that authorised an image (EV_EFI_VARIABLE_AUTHORITY) */
+efi_status_t tcg2_measure_image_authority(const efi_guid_t *owner,
+					  const void *data, size_t size);
 /* measure the pe-coff image, extend PCR and add Event Log */
 efi_status_t tcg2_measure_pe_image(void *efi, u64 efi_size,
 				   struct efi_loaded_image_obj *handle,
@@ -1116,10 +1119,18 @@ bool efi_hash_regions(struct image_region *regs, int count,
 bool efi_signature_lookup_digest(struct efi_image_regions *regs,
 				 struct efi_signature_store *db,
 				 bool dbx);
+bool efi_signature_lookup_digest_auth(struct efi_image_regions *regs,
+				      struct efi_signature_store *db,
+				      bool dbx, struct efi_sig_data **auth);
 bool efi_signature_verify(struct efi_image_regions *regs,
 			  struct pkcs7_message *msg,
 			  struct efi_signature_store *db,
 			  struct efi_signature_store *dbx);
+bool efi_signature_verify_auth(struct efi_image_regions *regs,
+			       struct pkcs7_message *msg,
+			       struct efi_signature_store *db,
+			       struct efi_signature_store *dbx,
+			       struct efi_sig_data **auth);
 static inline bool efi_signature_verify_one(struct efi_image_regions *regs,
 					    struct pkcs7_message *msg,
 					    struct efi_signature_store *db)

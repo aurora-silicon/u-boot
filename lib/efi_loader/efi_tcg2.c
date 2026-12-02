@@ -20,6 +20,7 @@
 #include <version_string.h>
 #include <tpm_api.h>
 #include <u-boot/hash-checksum.h>
+#include <u-boot/sha256.h>
 #include <linux/unaligned/be_byteshift.h>
 #include <linux/unaligned/le_byteshift.h>
 #include <linux/unaligned/generic.h>
@@ -1019,6 +1020,66 @@ static efi_status_t tcg2_measure_variable(struct udevice *dev, u32 pcr_index,
 			    (u8 *)event);
 	free(event);
 	return ret;
+}
+
+#define TCG2_AUTHORITY_MAX	16
+static u8 tcg2_authority_seen[TCG2_AUTHORITY_MAX][TPM2_SHA256_DIGEST_SIZE];
+static int tcg2_authority_count;
+
+/**
+ * tcg2_measure_image_authority() - measure the db entry that authorised an image
+ *
+ * TCG PC Client Platform Firmware Profile: when Secure Boot authorises an
+ * image, log the EFI_SIGNATURE_DATA (owner GUID + certificate or hash) of the
+ * db entry that verified it as EV_EFI_VARIABLE_AUTHORITY in PCR 7, as a
+ * UEFI_VARIABLE_DATA for db. Each distinct entry is measured only once.
+ *
+ * @owner:	SignatureOwner of the db entry
+ * @data:	SignatureData of the db entry
+ * @size:	size of @data
+ *
+ * Return:	status code
+ */
+efi_status_t tcg2_measure_image_authority(const efi_guid_t *owner,
+					  const void *data, size_t size)
+{
+	struct udevice *dev;
+	u8 digest[TPM2_SHA256_DIGEST_SIZE];
+	u8 *sig;
+	efi_status_t ret;
+	int i;
+
+	if (!is_tcg2_protocol_installed())
+		return EFI_SUCCESS;
+
+	if (tcg2_platform_get_tpm2(&dev))
+		return EFI_SECURITY_VIOLATION;
+
+	sig = malloc(sizeof(efi_guid_t) + size);
+	if (!sig)
+		return EFI_OUT_OF_RESOURCES;
+	guidcpy((efi_guid_t *)sig, owner);
+	memcpy(sig + sizeof(efi_guid_t), data, size);
+
+	sha256_csum_wd(sig, sizeof(efi_guid_t) + size, digest, SHA256_SUM_LEN);
+	for (i = 0; i < tcg2_authority_count; i++) {
+		if (!memcmp(tcg2_authority_seen[i], digest, sizeof(digest))) {
+			free(sig);
+			return EFI_SUCCESS;
+		}
+	}
+
+	ret = tcg2_measure_variable(dev, 7, EV_EFI_VARIABLE_AUTHORITY, u"db",
+				    &efi_guid_image_security_database,
+				    sizeof(efi_guid_t) + size, sig);
+	free(sig);
+	if (ret != EFI_SUCCESS)
+		return ret;
+
+	if (tcg2_authority_count < TCG2_AUTHORITY_MAX)
+		memcpy(tcg2_authority_seen[tcg2_authority_count++], digest,
+		       sizeof(digest));
+	return EFI_SUCCESS;
 }
 
 /**

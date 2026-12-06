@@ -11,6 +11,7 @@
 #include <lmb.h>
 #include <nvme.h>
 #include <part.h>
+#include <u-boot/uuid.h>
 #include <linux/ioport.h>
 #include <linux/stringify.h>
 
@@ -1057,20 +1058,31 @@ u64 get_page_table_size(void)
  * aurora,efi-system-partition; LEGACY-ASAHI(2027-02-28): aura builds before
  * the rename only write asahi,efi-system-partition, so fall back to it.
  */
+static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
+{
+	const char *uuid;
+	int len;
+
+	uuid = ofnode_get_property(node, prop, &len);
+	if (!uuid || len <= UUID_STR_LEN || !memchr(uuid, '\0', len))
+		return NULL;
+	if (!uuid_str_valid(uuid))
+		return NULL;
+	return uuid;
+}
+
 static const char *aurora_chosen_esp_uuid(void)
 {
 	const char *uuid;
 	ofnode node;
-	int len;
 
 	node = ofnode_path("/chosen");
 	if (!ofnode_valid(node))
 		return NULL;
 
-	uuid = ofnode_get_property(node, "aurora,efi-system-partition", &len);
+	uuid = aurora_chosen_valid_uuid(node, "aurora,efi-system-partition");
 	if (!uuid)
-		uuid = ofnode_get_property(node, "asahi,efi-system-partition",
-					    &len);
+		uuid = aurora_chosen_valid_uuid(node, "asahi,efi-system-partition");
 	return uuid;
 }
 

@@ -1071,27 +1071,34 @@ static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
 	return uuid;
 }
 
-static const char *aurora_chosen_esp_uuid(void)
+static void aurora_chosen_esp_uuids(const char **aurora_uuid,
+				    const char **legacy_uuid)
 {
-	const char *uuid;
 	ofnode node;
+
+	*aurora_uuid = NULL;
+	*legacy_uuid = NULL;
 
 	node = ofnode_path("/chosen");
 	if (!ofnode_valid(node))
-		return NULL;
+		return;
 
-	uuid = aurora_chosen_valid_uuid(node, "aurora,efi-system-partition");
-	if (!uuid)
-		uuid = aurora_chosen_valid_uuid(node, "asahi,efi-system-partition");
-	return uuid;
+	*aurora_uuid = aurora_chosen_valid_uuid(node,
+						"aurora,efi-system-partition");
+	*legacy_uuid = aurora_chosen_valid_uuid(node,
+						"asahi,efi-system-partition");
 }
 
 static char *aurora_esp_devpart(void)
 {
 	struct disk_partition info;
 	struct blk_desc *nvme_blk;
-	const char *uuid = NULL;
-	int devnum, p, part, ret;
+	const char *aurora_uuid = NULL;
+	const char *legacy_uuid = NULL;
+	int devnum, p, ret;
+	int match_devnum = 0, match_part = 0;
+	int legacy_devnum = 0, legacy_part = 0;
+	int first_devnum = 0, first_part = 0;
 	static char devpart[64];
 	struct udevice *dev;
 
@@ -1102,10 +1109,10 @@ static char *aurora_esp_devpart(void)
 	if (of_machine_is_compatible("apple,t8152"))
 		return devpart;
 
-	uuid = aurora_chosen_esp_uuid();
+	aurora_chosen_esp_uuids(&aurora_uuid, &legacy_uuid);
 
 	nvme_scan_namespace();
-	for (devnum = 0, part = 0; ; devnum++) {
+	for (devnum = 0; ; devnum++) {
 		nvme_blk = blk_get_devnum_by_uclass_id(UCLASS_NVME, devnum);
 		if (!nvme_blk)
 			break;
@@ -1121,24 +1128,44 @@ static char *aurora_esp_devpart(void)
 				break;
 
 			if (info.bootable & PART_EFI_SYSTEM_PARTITION) {
-				if (uuid && strcasecmp(uuid, info.uuid) == 0) {
-					part = p;
+				if (aurora_uuid &&
+				    strcasecmp(aurora_uuid, info.uuid) == 0) {
+					match_devnum = devnum;
+					match_part = p;
 					break;
 				}
-				if (part == 0)
-					part = p;
+				if (legacy_part == 0 && legacy_uuid &&
+				    strcasecmp(legacy_uuid, info.uuid) == 0) {
+					legacy_devnum = devnum;
+					legacy_part = p;
+				}
+				if (first_part == 0) {
+					first_devnum = devnum;
+					first_part = p;
+				}
 			}
 		}
 
-		if (part > 0)
+		if (match_part > 0)
 			break;
 	}
 
-	if (part > 0) {
-		snprintf(devpart, sizeof(devpart), "%x:%x", devnum, part);
+	if (match_part == 0) {
+		if (legacy_part > 0) {
+			match_devnum = legacy_devnum;
+			match_part = legacy_part;
+		} else if (first_part > 0) {
+			match_devnum = first_devnum;
+			match_part = first_part;
+		}
+	}
+
+	if (match_part > 0) {
+		snprintf(devpart, sizeof(devpart), "%x:%x",
+			 match_devnum, match_part);
 		efi_system_partition.uclass_id = UCLASS_NVME;
-		efi_system_partition.devnum = devnum;
-		efi_system_partition.part = part;
+		efi_system_partition.devnum = match_devnum;
+		efi_system_partition.part = match_part;
 	}
 
 	return devpart;

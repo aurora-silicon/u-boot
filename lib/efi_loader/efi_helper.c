@@ -15,6 +15,7 @@
 #include <malloc.h>
 #include <mapmem.h>
 #include <dm.h>
+#include <fdt_support.h>
 #include <fs.h>
 #include <efi.h>
 #include <efi_api.h>
@@ -455,6 +456,9 @@ efi_status_t efi_env_set_load_options(efi_handle_t handle,
  *		FDT start
  * Return:	status code
  */
+/* Bytes allocated for the device tree copy installed for the payload */
+static ulong efi_fdt_alloc_size;
+
 static efi_status_t copy_fdt(void **fdtp)
 {
 	efi_status_t ret = 0;
@@ -503,6 +507,7 @@ static efi_status_t copy_fdt(void **fdtp)
 	new_fdt = (void *)(uintptr_t)new_fdt_addr;
 	memcpy(new_fdt, fdt, fdt_totalsize(fdt));
 	fdt_set_totalsize(new_fdt, fdt_size);
+	efi_fdt_alloc_size = fdt_size;
 
 	*fdtp = new_fdt;
 
@@ -599,6 +604,24 @@ efi_status_t efi_install_fdt(void *fdt)
 	if (image_setup_libfdt(&img, fdt, false)) {
 		log_err("failed to process device tree\n");
 		return EFI_LOAD_ERROR;
+	}
+
+	/*
+	 * image_setup_libfdt() shrank the copy to the page holding its last
+	 * byte, so the free space left depends on the tree's size. Give the
+	 * boot record a fixed room back (copy_fdt() allocated
+	 * CONFIG_SYS_FDT_PAD), for the images loaded before and after this.
+	 */
+	if (IS_ENABLED(CONFIG_EFI_AURORA_MEASURE)) {
+		/* what fdt_shrink_to_minimum() will ask for (page aligned copy) */
+		ulong want = ALIGN(fdt_off_dt_strings(fdt) +
+				   fdt_size_dt_strings(fdt) +
+				   5 * sizeof(struct fdt_reserve_entry) +
+				   EFI_AURORA_FDT_ROOM, EFI_PAGE_SIZE);
+
+		if (want > efi_fdt_alloc_size ||
+		    fdt_shrink_to_minimum(fdt, EFI_AURORA_FDT_ROOM) < 0)
+			log_warning("aurora: no room for the boot record\n");
 	}
 
 	/*

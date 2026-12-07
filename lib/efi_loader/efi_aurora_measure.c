@@ -42,7 +42,7 @@ static const char *chain_state(const char *prev, bool enforcing, bool passed)
 static int add_one(void *fdt, const struct aurora_measurement *m)
 {
 	char name[24];
-	int chosen, node, e, idx = 0;
+	int chosen, node, e, idx = 0, ret;
 	const char *prev;
 
 	chosen = fdt_path_offset(fdt, "/chosen");
@@ -53,38 +53,62 @@ static int add_one(void *fdt, const struct aurora_measurement *m)
 		node = fdt_add_subnode(fdt, chosen, "aurora,boot-security");
 		if (node < 0)
 			return node;
-		fdt_setprop_string(fdt, node, "compatible",
-				   "aurora,boot-security-v1");
-		fdt_setprop_u32(fdt, node, "#address-cells", 1);
-		fdt_setprop_u32(fdt, node, "#size-cells", 0);
+		ret = fdt_setprop_string(fdt, node, "compatible",
+					 "aurora,boot-security-v1");
+		if (!ret)
+			ret = fdt_setprop_u32(fdt, node, "#address-cells", 1);
+		if (!ret)
+			ret = fdt_setprop_u32(fdt, node, "#size-cells", 0);
+		if (ret) {
+			fdt_del_node(fdt, node);
+			return ret;
+		}
 	}
 	for (e = fdt_first_subnode(fdt, node); e >= 0;
 	     e = fdt_next_subnode(fdt, e))
 		idx++;
 
+	/* A record is written whole or not at all: a retry must not find half of one */
 	snprintf(name, sizeof(name), "measurement@%d", idx);
 	e = fdt_add_subnode(fdt, node, name);
 	if (e < 0)
 		return e;
-	fdt_setprop_u32(fdt, e, "reg", idx);
-	fdt_setprop_string(fdt, e, "stage", "u-boot");
-	fdt_setprop_string(fdt, e, "policy", m->enforcing ? "enforce" :
-			   m->audit ? "audit" : "off");
-	fdt_setprop_string(fdt, e, "component", "efi-image");
-	fdt_setprop_string(fdt, e, "verdict",
-			   !m->enforcing && !m->audit ? "measured" :
-			   m->authenticated ? "verified" : "bad-signature");
-	fdt_setprop(fdt, e, "sha256", m->digest, sizeof(m->digest));
+	ret = fdt_setprop_u32(fdt, e, "reg", idx);
+	if (!ret)
+		ret = fdt_setprop_string(fdt, e, "stage", "u-boot");
+	if (!ret)
+		ret = fdt_setprop_string(fdt, e, "policy", m->enforcing ? "enforce" :
+					 m->audit ? "audit" : "off");
+	if (!ret)
+		ret = fdt_setprop_string(fdt, e, "component", "efi-image");
+	if (!ret)
+		ret = fdt_setprop_string(fdt, e, "verdict",
+					 !m->enforcing && !m->audit ? "measured" :
+					 m->authenticated ? "verified" : "bad-signature");
+	if (!ret)
+		ret = fdt_setprop(fdt, e, "sha256", m->digest, sizeof(m->digest));
+	if (ret)
+		goto undo;
 
+	/* offsets moved with the new node: look the parent up again */
 	node = fdt_subnode_offset(fdt, fdt_path_offset(fdt, "/chosen"),
 				  "aurora,boot-security");
 	prev = fdt_getprop(fdt, node, "state", NULL);
-	fdt_setprop_string(fdt, node, "state",
-			   chain_state(prev, m->enforcing, m->authenticated));
-	fdt_setprop_string(fdt, node, "uefi-secure-boot",
-			   m->enforcing ? "enforcing" :
-			   m->audit ? "audit" : "off");
-	return 0;
+	ret = fdt_setprop_string(fdt, node, "state",
+				 chain_state(prev, m->enforcing, m->authenticated));
+	if (!ret)
+		ret = fdt_setprop_string(fdt, node, "uefi-secure-boot",
+					 m->enforcing ? "enforcing" :
+					 m->audit ? "audit" : "off");
+	if (!ret)
+		return 0;
+undo:
+	node = fdt_subnode_offset(fdt, fdt_path_offset(fdt, "/chosen"),
+				  "aurora,boot-security");
+	e = fdt_subnode_offset(fdt, node, name);
+	if (e >= 0)
+		fdt_del_node(fdt, e);
+	return ret;
 }
 
 /*

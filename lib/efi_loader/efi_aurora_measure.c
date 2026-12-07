@@ -39,11 +39,43 @@ static const char *chain_state(const char *prev, bool enforcing, bool passed)
 	return prev && !strcmp(prev, "verified") ? "verified" : "partial";
 }
 
+/* Copy of a string property of the record node, to put back on failure */
+struct saved_prop {
+	const char *name;
+	bool present;
+	char val[64];
+};
+
+static void save_prop(const void *fdt, int node, struct saved_prop *sp)
+{
+	int len;
+	const char *v = fdt_getprop(fdt, node, sp->name, &len);
+
+	sp->present = v && len > 0 && len <= (int)sizeof(sp->val);
+	if (sp->present)
+		memcpy(sp->val, v, len);
+}
+
+static void restore_prop(void *fdt, int node, const struct saved_prop *sp)
+{
+	if (sp->present)
+		fdt_setprop_string(fdt, node, sp->name, sp->val);
+	else
+		fdt_delprop(fdt, node, sp->name);
+}
+
+static int record_node(const void *fdt)
+{
+	return fdt_subnode_offset(fdt, fdt_path_offset(fdt, "/chosen"),
+				  "aurora,boot-security");
+}
+
 static int add_one(void *fdt, const struct aurora_measurement *m)
 {
+	struct saved_prop state = { .name = "state" };
+	struct saved_prop uefi = { .name = "uefi-secure-boot" };
 	char name[24];
 	int chosen, node, e, idx = 0, ret;
-	const char *prev;
 
 	chosen = fdt_path_offset(fdt, "/chosen");
 	if (chosen < 0)
@@ -68,7 +100,13 @@ static int add_one(void *fdt, const struct aurora_measurement *m)
 	     e = fdt_next_subnode(fdt, e))
 		idx++;
 
-	/* A record is written whole or not at all: a retry must not find half of one */
+	/*
+	 * A record is written whole or not at all, and the node's summary
+	 * keeps describing the records that are there: a retry must not find
+	 * half of one.
+	 */
+	save_prop(fdt, node, &state);
+	save_prop(fdt, node, &uefi);
 	snprintf(name, sizeof(name), "measurement@%d", idx);
 	e = fdt_add_subnode(fdt, node, name);
 	if (e < 0)
@@ -91,11 +129,10 @@ static int add_one(void *fdt, const struct aurora_measurement *m)
 		goto undo;
 
 	/* offsets moved with the new node: look the parent up again */
-	node = fdt_subnode_offset(fdt, fdt_path_offset(fdt, "/chosen"),
-				  "aurora,boot-security");
-	prev = fdt_getprop(fdt, node, "state", NULL);
+	node = record_node(fdt);
 	ret = fdt_setprop_string(fdt, node, "state",
-				 chain_state(prev, m->enforcing, m->authenticated));
+				 chain_state(state.present ? state.val : NULL,
+					     m->enforcing, m->authenticated));
 	if (!ret)
 		ret = fdt_setprop_string(fdt, node, "uefi-secure-boot",
 					 m->enforcing ? "enforcing" :
@@ -103,11 +140,14 @@ static int add_one(void *fdt, const struct aurora_measurement *m)
 	if (!ret)
 		return 0;
 undo:
-	node = fdt_subnode_offset(fdt, fdt_path_offset(fdt, "/chosen"),
-				  "aurora,boot-security");
+	/* dropping the record frees more than the summary can need */
+	node = record_node(fdt);
 	e = fdt_subnode_offset(fdt, node, name);
 	if (e >= 0)
 		fdt_del_node(fdt, e);
+	node = record_node(fdt);
+	restore_prop(fdt, node, &state);
+	restore_prop(fdt, node, &uefi);
 	return ret;
 }
 

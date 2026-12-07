@@ -1301,7 +1301,8 @@ u64 get_page_table_size(void)
 
 /*
  * The ESP U-Boot boots from, as "dev:part".  It is the ESP that the boot
- * loader names in /chosen/asahi,efi-system-partition.
+ * loader names in /chosen/aurora,efi-system-partition (falling back to
+ * /chosen/asahi,efi-system-partition; LEGACY-ASAHI(2027-02-28)).
  *
  * Another ESP is used only when the named one does not belong to an
  * install: it is not on the disk, U-Boot cannot read it, or it holds
@@ -1318,6 +1319,71 @@ u64 get_page_table_size(void)
  */
 #define ASAHI_EFI_LOADER	"EFI/BOOT/BOOTAA64.EFI"
 #define ASAHI_VENDORFW		"vendorfw/firmware.cpio"
+
+static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
+{
+	const char *uuid;
+	int len;
+
+	uuid = ofnode_get_property(node, prop, &len);
+	if (!uuid || len <= UUID_STR_LEN || !memchr(uuid, '\0', len))
+		return NULL;
+	if (!uuid_str_valid(uuid))
+		return NULL;
+	return uuid;
+}
+
+static void aurora_chosen_esp_uuids(const char **aurora_uuid,
+				    const char **legacy_uuid)
+{
+	ofnode node;
+
+	*aurora_uuid = NULL;
+	*legacy_uuid = NULL;
+
+	node = ofnode_path("/chosen");
+	if (!ofnode_valid(node))
+		return;
+
+	*aurora_uuid = aurora_chosen_valid_uuid(node,
+						"aurora,efi-system-partition");
+	/* LEGACY-ASAHI(2027-02-28): accept asahi, fallback during transition */
+	*legacy_uuid = aurora_chosen_valid_uuid(node,
+						"asahi,efi-system-partition");
+}
+
+static bool aurora_esp_uuid_on_nvme(const char *uuid)
+{
+	struct disk_partition info;
+	struct blk_desc *nvme_blk;
+	struct udevice *dev;
+	int devnum, p;
+
+	if (!uuid)
+		return false;
+
+	for (devnum = 0; ; devnum++) {
+		nvme_blk = blk_get_devnum_by_uclass_id(UCLASS_NVME, devnum);
+		if (!nvme_blk)
+			break;
+
+		dev = dev_get_parent(nvme_blk->bdev);
+		if (!IS_ENABLED(CONFIG_NVME_APPLE) ||
+		    dev->driver != DM_DRIVER_GET(apple_nvme))
+			continue;
+
+		for (p = 1; p <= MAX_SEARCH_PARTITIONS; p++) {
+			if (part_get_info(nvme_blk, p, &info) < 0)
+				break;
+			if (!(info.bootable & PART_EFI_SYSTEM_PARTITION))
+				continue;
+			if (!strcasecmp(uuid, info.uuid))
+				return true;
+		}
+	}
+
+	return false;
+}
 
 /* What one disk holds, as seen by asahi_esp_devpart(). */
 struct asahi_esp_scan {
@@ -1380,14 +1446,15 @@ static char *asahi_esp_devpart(void)
 	enum asahi_esp_choice choice;
 	struct disk_partition info;
 	struct blk_desc *nvme_blk;
+	const char *aurora_uuid = NULL;
+	const char *legacy_uuid = NULL;
 	const char *uuid = NULL;
-	int devnum, len, p, part;
+	int devnum, p, part;
 	char named_uuid[UUID_STR_LEN + 1];
 	char other_uuid[UUID_STR_LEN + 1];
 	char first_uuid[UUID_STR_LEN + 1];
 	static char devpart[64];
 	struct udevice *dev;
-	ofnode node;
 
 	if (devpart[0])
 		return devpart;
@@ -1396,13 +1463,15 @@ static char *asahi_esp_devpart(void)
 	if (of_machine_is_compatible("apple,t8152"))
 		return devpart;
 
-	node = ofnode_path("/chosen");
-	if (ofnode_valid(node)) {
-		uuid = ofnode_get_property(node, "asahi,efi-system-partition",
-					   &len);
-	}
+	aurora_chosen_esp_uuids(&aurora_uuid, &legacy_uuid);
 
 	nvme_scan_namespace();
+	if (aurora_uuid && aurora_esp_uuid_on_nvme(aurora_uuid))
+		uuid = aurora_uuid;
+	else if (legacy_uuid && aurora_esp_uuid_on_nvme(legacy_uuid))
+		uuid = legacy_uuid;
+	else
+		uuid = aurora_uuid ? aurora_uuid : legacy_uuid;
 	for (devnum = 0, part = 0; ; devnum++) {
 		nvme_blk = blk_get_devnum_by_uclass_id(UCLASS_NVME, devnum);
 		if (!nvme_blk)
@@ -1926,9 +1995,15 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 	/* The OS finds its firmware on the ESP it was booted from. */
 	if (asahi_esp_moved) {
 		node = fdt_path_offset(blob, "/chosen");
-		if (node >= 0)
-			fdt_setprop_string(blob, node, "asahi,efi-system-partition",
+		if (node >= 0) {
+			fdt_setprop_string(blob, node,
+					   "aurora,efi-system-partition",
 					   asahi_esp_uuid);
+			/* LEGACY-ASAHI(2027-02-28): keep legacy alias */
+			fdt_setprop_string(blob, node,
+					   "asahi,efi-system-partition",
+					   asahi_esp_uuid);
+		}
 	}
 
 	/*

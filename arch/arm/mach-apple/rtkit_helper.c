@@ -95,17 +95,25 @@ static bool rtkit_helper_uses_dram(struct udevice *dev)
 {
 	return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
 	       (device_is_compatible(dev, "apple,t8140-rtk-helper-asc4") ||
-		(of_machine_is_compatible("apple,j614s") &&
-		 device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")));
+		device_is_compatible(dev, "apple,t6041-rtk-helper-asc4"));
 }
 
-/* J713 and J614s Linux consume the initialized session without owning its RTKit epoch. */
-static bool rtkit_helper_j713_handoff(struct udevice *dev)
+/*
+ * The retained form: Linux consumes the initialized session without owning
+ * its RTKit epoch. Every T6040/T6041 MTP gets it (both are apple,t6041-mtp,
+ * and Linux keys its adoption on that compatible, not on the board); the
+ * T8132 MTP only on the J713.
+ */
+bool apple_rtkit_helper_retained(ofnode node)
 {
 	return (of_machine_is_compatible("apple,j713") &&
-		device_is_compatible(dev, "apple,t8132-rtk-helper-asc4")) ||
-	       (of_machine_is_compatible("apple,j614s") &&
-		device_is_compatible(dev, "apple,t6041-rtk-helper-asc4"));
+		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+}
+
+static bool rtkit_helper_j713_handoff(struct udevice *dev)
+{
+	return apple_rtkit_helper_retained(dev_ofnode(dev));
 }
 
 static void rtkit_helper_read_dma_window(struct udevice *dev)
@@ -242,13 +250,12 @@ static void shmem_destroy(void *cookie, struct apple_rtkit_buffer *buf) {
 
 /*
  * Keep T8140 MTP and its DART untouched in the default build.  Never touch
- * T6040 MTP except for the J614s retained handoff.
+ * the T6040/T6041 MTP except for its retained handoff.
  */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
 	if (ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4"))
-		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-		       of_machine_is_compatible("apple,j614s");
+		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
 
 	return !ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
 	       IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
@@ -277,11 +284,11 @@ static int rtkit_helper_probe(struct udevice *dev)
 	    rtkit_helper_inventory_handoff(dev))
 		rtkit_helper_read_dma_window(dev);
 
-	if (of_machine_is_compatible("apple,j614s") &&
-	    device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
+	/* Checked before the start: this firmware cannot be started twice. */
+	if (device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
 		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
 		if (ret) {
-			printf("J614s: MTP DART bypass unavailable (%d)\n", ret);
+			printf("T6041: MTP DART bypass unavailable (%d)\n", ret);
 			return ret;
 		}
 	}

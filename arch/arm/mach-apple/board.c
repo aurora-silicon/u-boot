@@ -1743,18 +1743,26 @@ static void apple_efi_late_init(bool start_keyboard)
 	apple_loader_initrd(chosen);
 }
 
-/* Prepare the live helper before the keyboard console consumes discovery. */
-static int j713_prepare_input(void)
+/* The enabled MTP whose running session the OS takes in the retained form. */
+static ofnode apple_retained_mtp(void)
 {
-	ofnode node, input;
+	ofnode node;
+
+	ofnode_for_each_compatible_node(node, "apple,mtp")
+		if (ofnode_is_enabled(node) && apple_rtkit_helper_retained(node))
+			return node;
+	return ofnode_null();
+}
+
+/* Prepare the live helper before the keyboard console consumes discovery. */
+static int j713_prepare_input(ofnode node)
+{
+	ofnode input;
 	struct udevice *helper;
 	fdt_addr_t data;
 	ulong start;
 	int ret, index;
 
-	node = ofnode_by_compatible(ofnode_null(),
-		of_machine_is_compatible("apple,j614s") ?
-		"apple,t6041-rtk-helper-asc4" : "apple,t8132-rtk-helper-asc4");
 	if (!ofnode_valid(node))
 		return -ENODEV;
 	ret = uclass_get_device_by_ofnode(UCLASS_MISC, node, &helper);
@@ -1820,27 +1828,30 @@ static void apple_typec_late_init(void)
 int board_late_init(void)
 {
 	bool start_keyboard = true;
+	ofnode retained = ofnode_null();
 	u32 status = 0;
 	phys_addr_t addr;
 
 	env_set("storage_interface", blk_get_uclass_name(UCLASS_NVME));
 	env_set("fw_dev_part", asahi_esp_devpart());
 
-	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-	    (of_machine_is_compatible("apple,j713") ||
-	     of_machine_is_compatible("apple,j614s"))) {
-		int ret = j713_prepare_input();
+	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+		retained = apple_retained_mtp();
+	if (ofnode_valid(retained)) {
+		int ret = j713_prepare_input(retained);
 
 		start_keyboard = !ret;
 		if (ret)
 			printf("MTP: input unavailable (%d); continuing boot\n", ret);
-	}
-	/* T6040 and T6041 stay with Linux except for the J614s retained handoff. */
-	if ((of_machine_is_compatible("apple,t6040") &&
-	     !of_machine_is_compatible("apple,j614s")) ||
-	    of_machine_is_compatible("apple,t6041") ||
-	    of_machine_is_compatible("apple,t6050"))
+	} else if (of_machine_is_compatible("apple,t6040") ||
+		   of_machine_is_compatible("apple,t6041") ||
+		   of_machine_is_compatible("apple,t6050")) {
+		/*
+		 * No retained handoff: a T6040/T6041 without an enabled MTP
+		 * (the desktops), and the T6050, whose MTP stays with Linux.
+		 */
 		start_keyboard = false;
+	}
 	/* A helper the OS adopts running is started for U-Boot's keyboard too. */
 	if (apple_rtkit_helper_any_keeps_running() ||
 	    of_machine_is_compatible("apple,j613") ||
@@ -1899,11 +1910,11 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) {
 		ret = apple_rtkit_helper_fdt_fixup(blob);
 		/*
-		 * A refused J713 handoff must not reach Linux. Elsewhere a failed
-		 * fixup only costs the OS the running session: keep booting.
+		 * A refused retained handoff must not reach Linux. Elsewhere
+		 * a failed fixup only costs the OS the running session: keep
+		 * booting.
 		 */
-		if (ret && (of_machine_is_compatible("apple,j713") ||
-			    of_machine_is_compatible("apple,j614s")))
+		if (ret && ofnode_valid(apple_retained_mtp()))
 			return ret;
 		if (ret)
 			printf("RTKit helper OS handoff fixup failed (%d); continuing\n",

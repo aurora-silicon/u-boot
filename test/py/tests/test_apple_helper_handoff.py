@@ -241,7 +241,7 @@ int main(void)
 def test_j713_finishes_late_startup_requests(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     text = (repo / 'arch/arm/mach-apple/board.c').read_text()
-    start = text.index('static int j713_prepare_input(void)')
+    start = text.index('static int j713_prepare_input(ofnode node)')
     production = text[start:text.index('\n}', start) + 2]
     harness = r'''
 #include <assert.h>
@@ -258,15 +258,11 @@ typedef unsigned long ulong;
 #define debug(...) ((void)0)
 struct udevice { int unused; };
 static struct udevice helper;
-static int polls, fault, ready, j614;
+static int polls, fault, ready;
 static ulong ticks;
-static bool of_machine_is_compatible(const char *s) { return j614 && !strcmp(s, "apple,j614s"); }
-static ofnode ofnode_null(void) { return 0; }
-static ofnode ofnode_by_compatible(ofnode n, const char *s)
-{ assert(!strcmp(s, j614 ? "apple,t6041-rtk-helper-asc4" : "apple,t8132-rtk-helper-asc4")); return 1; }
 static int ofnode_valid(ofnode n) { return n != 0; }
 static int uclass_get_device_by_ofnode(int cls, ofnode n, struct udevice **dev)
-{ *dev = &helper; return fault == 1 ? -EIO : 0; }
+{ assert(n == 1); *dev = &helper; return fault == 1 ? -EIO : 0; }
 static ofnode ofnode_get_aliases_node(const char *s) { return 3; }
 static ofnode ofnode_get_parent(ofnode n) { return 2; }
 static int ofnode_stringlist_search(ofnode n, const char *p, const char *s) { return 3; }
@@ -281,9 +277,11 @@ static void apple_rtkit_helper_input_ready(struct udevice *dev) { ready++; }
 ''' + production + r'''
 int main(void)
 {
- for (j614 = 0; j614 < 2; j614++) for (fault = 0; fault < 4; fault++) {
+ /* No enabled retained MTP: nothing is started. */
+ assert(j713_prepare_input(0) == -ENODEV && !polls && !ready);
+ for (fault = 0; fault < 4; fault++) {
   polls = ticks = ready = 0;
-  assert(j713_prepare_input() == (fault == 0 ? 0 : fault == 2 ? -ETIMEDOUT : -EIO));
+  assert(j713_prepare_input(1) == (fault == 0 ? 0 : fault == 2 ? -ETIMEDOUT : -EIO));
   assert(ready == (fault == 0));
   if (fault == 0) assert(polls == 3);
   if (fault == 1) assert(!polls);
@@ -433,7 +431,7 @@ int main(void) {
     subprocess.run([str(binary)], check=True)
 
 
-def test_j614s_helper_requires_keyboard_config(tmp_path):
+def test_t6041_helper_requires_keyboard_config(tmp_path):
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
     start = text.index('bool apple_rtkit_helper_allowed(')
@@ -443,30 +441,84 @@ def test_j614s_helper_requires_keyboard_config(tmp_path):
 #include <stdbool.h>
 #include <string.h>
 typedef int ofnode;
-static bool enabled, j614;
+static bool enabled;
 #define CONFIG_APPLE_MTP_KEYB 1
 #define IS_ENABLED(x) (enabled)
+/* No board is asked: the T6041 helper node decides. */
 static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
     return node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4");
-}
-static bool of_machine_is_compatible(const char *compat) {
-    assert(!strcmp(compat, "apple,j614s"));
-    return j614;
 }
 ''' + text[start:end] + r'''
 int main(void) {
     assert(!apple_rtkit_helper_allowed(1));
-    j614 = true;
-    assert(!apple_rtkit_helper_allowed(1));
     enabled = true;
     assert(apple_rtkit_helper_allowed(1));
-    j614 = false;
-    assert(!apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(0));
     return 0;
 }
 '''
     c, binary = tmp_path / 'helper_allowed.c', tmp_path / 'helper_allowed'
+    c.write_text(unit)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_retained_handoff_follows_the_mtp_node(tmp_path):
+    """Every T6040/T6041 MTP is retained whatever the board; T8132 only on J713."""
+    root = Path(__file__).resolve().parents[3]
+    text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
+    start = text.index('bool apple_rtkit_helper_retained(')
+    retained = text[start:text.index('\n}', start) + 2]
+    text = (root / 'arch/arm/mach-apple/board.c').read_text()
+    start = text.index('static ofnode apple_retained_mtp(void)')
+    board = text[start:text.index('\n}', start) + 2]
+    unit = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+typedef int ofnode;
+struct row { const char *machine, *helper; bool enabled, retained; };
+static const struct row rows[] = {
+    { "apple,j713", "apple,t8132-rtk-helper-asc4", true, true },
+    { "apple,j604", "apple,t8132-rtk-helper-asc4", true, false },
+    { "apple,j715", "apple,t8132-rtk-helper-asc4", true, false },
+    { "apple,j614s", "apple,t6041-rtk-helper-asc4", true, true },
+    { "apple,j616s", "apple,t6041-rtk-helper-asc4", true, true },
+    { "apple,j614c", "apple,t6041-rtk-helper-asc4", true, true },
+    { "apple,j616c", "apple,t6041-rtk-helper-asc4", true, true },
+    /* Desktops: the node is there, disabled. */
+    { "apple,j773s", "apple,t6041-rtk-helper-asc4", false, true },
+    { "apple,j575c", "apple,t6041-rtk-helper-asc4", false, true },
+    { "apple,j700", "apple,t8140-rtk-helper-asc4", true, false },
+    { "apple,j613", "apple,t8122-rtk-helper-asc4", true, false },
+    { "apple,j413", "apple,t8112-rtk-helper-asc4", true, false },
+};
+static const struct row *row;
+static bool of_machine_is_compatible(const char *compat) {
+    return !strcmp(compat, row->machine);
+}
+/* Node 1 is the board's MTP helper. */
+static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
+    return node == 1 && !strcmp(compat, row->helper);
+}
+static bool ofnode_is_enabled(ofnode node) { return node == 1 && row->enabled; }
+static ofnode ofnode_null(void) { return 0; }
+#define ofnode_for_each_compatible_node(node, compat) \
+    for (assert(!strcmp(compat, "apple,mtp")), node = 1; node == 1; node = 0)
+''' + retained + board + r'''
+int main(void) {
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        row = &rows[i];
+        assert(apple_rtkit_helper_retained(1) == row->retained);
+        assert(!apple_rtkit_helper_retained(0));
+        /* board_late_init() and ft_board_setup() only see an enabled one. */
+        assert(apple_retained_mtp() == (row->retained && row->enabled));
+    }
+    return 0;
+}
+'''
+    c, binary = tmp_path / 'retained.c', tmp_path / 'retained'
     c.write_text(unit)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     str(c), '-o', str(binary)], check=True)

@@ -1436,12 +1436,11 @@ static void apple_early_map_dram(void)
 
 void enable_caches(void)
 {
-	/* Leave the early tables, in the copy that relocation left behind */
-	if (dcache_status()) {
+	if (dcache_status())
 		dcache_disable();
-		gd->arch.tlb_fillptr = 0;
-	}
 
+	/* The DRAM fallback may have disabled the cache with early tables set. */
+	gd->arch.tlb_fillptr = 0;
 	build_mem_map();
 
 	icache_enable();

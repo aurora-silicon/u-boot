@@ -49,7 +49,10 @@ bool apple_rtkit_helper_allowed(ofnode node);
 #if IS_ENABLED(CONFIG_APPLE_MTP_KEYB)
 bool apple_rtkit_helper_keeps_running(ofnode node);
 bool apple_rtkit_helper_any_keeps_running(void);
+/* The OS takes this helper's running session in the retained form. */
+bool apple_rtkit_helper_retained(ofnode node);
 #else
+static inline bool apple_rtkit_helper_retained(ofnode node) { return false; }
 static inline bool apple_rtkit_helper_keeps_running(ofnode node) { return false; }
 static inline bool apple_rtkit_helper_any_keeps_running(void) { return false; }
 #endif

@@ -16,7 +16,12 @@ HARNESS = r'''
 #define PART_EFI_SYSTEM_PARTITION (1 << 2)
 #define UCLASS_NVME 1
 typedef int ofnode;
-struct udevice { int unused; };
+#define CONFIG_NVME_APPLE 1
+#define IS_ENABLED(option) (option)
+#define DM_DRIVER_GET(name) (&name)
+struct driver { int unused; };
+static const struct driver apple_nvme, other_nvme;
+struct udevice { const struct driver *driver; };
 struct blk_desc { struct udevice *bdev; };
 struct disk_partition { char uuid[UUID_STR_LEN + 1]; int bootable; };
 static struct { int uclass_id, devnum, part; } efi_system_partition;
@@ -27,7 +32,7 @@ static int nparts;
 static char *pid[16], *pflags[16];
 static const char *named;
 static int cur;
-static struct udevice nvme;
+static struct udevice nvme = { .driver = DM_DRIVER_GET(apple_nvme) };
 static struct blk_desc disk = { .bdev = &nvme };
 
 static size_t test_strlcpy(char *d, const char *s, size_t n)
@@ -45,7 +50,6 @@ static void nvme_scan_namespace(void) {}
 static struct blk_desc *blk_get_devnum_by_uclass_id(int id, int devnum)
 { return devnum ? NULL : &disk; }
 static struct udevice *dev_get_parent(struct udevice *d) { return d; }
-static bool device_is_compatible(struct udevice *d, const char *c) { return true; }
 static int part_get_info(struct blk_desc *d, int p, struct disk_partition *info)
 {
 	if (p > nparts)
@@ -75,6 +79,11 @@ int main(int argc, char **argv)
 {
 	const char *devpart;
 
+	if (!strcmp(argv[1], "--other-nvme")) {
+		nvme.driver = DM_DRIVER_GET(other_nvme);
+		argc--;
+		argv++;
+	}
 	named = strcmp(argv[1], "-") ? argv[1] : NULL;
 	for (nparts = 0; nparts + 2 < argc; nparts++) {
 		pid[nparts] = argv[nparts + 2];
@@ -170,3 +179,9 @@ def test_apple_esp_choice(esp_binary, name, named, parts, devpart, moved, uuid):
         assert out.startswith('ESP: named ESP '), out
     if moved:
         assert 'telling the OS' in out, out
+
+
+def test_non_apple_nvme_is_ignored(esp_binary):
+    out = subprocess.run([str(esp_binary), '--other-nvme', OS_A, f'{OS_A}:ERLV'],
+                         check=True, capture_output=True, text=True).stdout
+    assert out.strip() == 'RESULT devpart=- moved=0 uuid=-'

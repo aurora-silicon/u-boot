@@ -428,6 +428,16 @@ static bool apple_mtp_kbd_keep_running(struct udevice *dev)
 				"apple,rtkit-keep-running");
 }
 
+/* Whether the keyboard's helper goes to the OS in the retained form. */
+static bool apple_mtp_kbd_retained(struct udevice *dev)
+{
+	u32 phandle;
+
+	if (dev_read_u32(dev, "apple,helper-cpu", &phandle) < 0)
+		return false;
+	return apple_rtkit_helper_retained(ofnode_get_by_phandle(phandle));
+}
+
 static int get_rtkit_helper(struct udevice *dev)
 {
 	struct apple_mtp_kbd_priv *priv = dev_get_priv(dev);
@@ -440,8 +450,7 @@ static int get_rtkit_helper(struct udevice *dev)
 		return ret;
 
 	of_mtp = ofnode_get_by_phandle(phandle);
-	if (of_machine_is_compatible("apple,j713") ||
-	    of_machine_is_compatible("apple,j614s")) {
+	if (apple_rtkit_helper_retained(of_mtp)) {
 		/* Never retry an unprepared or failed retained coprocessor boot. */
 		ret = uclass_find_device_by_ofnode(UCLASS_MISC, of_mtp, &priv->helper);
 		if (ret)
@@ -491,16 +500,15 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	 * the OS adopts running (apple,rtkit-keep-running, e.g. the T6030 on
 	 * the 27.2 stub) is left to the OS the same way, gated by its DT
 	 * instead of the machine name.
-	 * J713 retains its running helper and replays discovery packets to
-	 * Linux at OS handoff.
+	 * J713 and every T6040/T6041 laptop retain their running helper and
+	 * replay discovery packets to Linux at OS handoff.
 	 */
 	if (apple_mtp_kbd_t8142(dev) || apple_mtp_halted_for_os() ||
 	    apple_mtp_kbd_keep_running(dev) ||
 	    of_machine_is_compatible("apple,t6020") ||
 	    of_machine_is_compatible("apple,t6050"))
 		return -ENODEV;
-	priv->j713 = of_machine_is_compatible("apple,j713") ||
-		     of_machine_is_compatible("apple,j614s");
+	priv->j713 = apple_mtp_kbd_retained(dev);
 	if (priv->j713) {
 		ret = get_rtkit_helper(dev);
 		if (ret)
@@ -567,9 +575,7 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	 * Discovery framing is independent of the optional STM identity service.
 	 * Preserve every INIT packet for Linux, including STM and trackpad.
 	 */
-	priv->announce = dev_read_bool(dev, "apple,no-stm") ||
-			 of_machine_is_compatible("apple,j713") ||
-			 of_machine_is_compatible("apple,j614s") ||
+	priv->announce = dev_read_bool(dev, "apple,no-stm") || priv->j713 ||
 			 (priv->helper &&
 			  apple_rtkit_helper_keeps_running(dev_ofnode(priv->helper)));
 	if (priv->announce) {

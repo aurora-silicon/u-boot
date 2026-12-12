@@ -419,6 +419,53 @@ static int dm_test_video_ansi(struct unit_test_state *uts)
 	return 0;
 }
 DM_TEST(dm_test_video_ansi, UTF_SCAN_PDATA | UTF_SCAN_FDT);
+
+/* EFI moves the cursor for a centred title before printing the shell. */
+static int check_ansi_line_start(struct unit_test_state *uts, const char *font)
+{
+	struct vidconsole_priv *priv;
+	struct udevice *dev, *con;
+	int width;
+
+	ut_assertok(select_vidconsole(uts, "vidconsole0"));
+	ut_assertok(video_get_nologo(uts, &dev));
+	ut_assertok(uclass_get_device(UCLASS_VIDEO_CONSOLE, 0, &con));
+	ut_assertok(vidconsole_select_font(con, font, 0));
+	priv = dev_get_uclass_priv(con);
+	width = priv->x_charsize;
+
+	ut_assertok(vidconsole_put_string(con, ANSI_ESC "[2;41HGRUB\r"));
+	ut_asserteq(0, priv->xcur_frac);
+	ut_assertok(vidconsole_put_string(con, ANSI_ESC "[5;17H\ngrub>"));
+	ut_asserteq(VID_TO_POS(5 * width), priv->xcur_frac);
+	ut_asserteq(5 * priv->y_charsize, priv->ycur);
+
+	/* ANSI columns are relative to the origin set by the caller. */
+	vidconsole_set_cursor_pos(con, 3, 0);
+	ut_assertok(vidconsole_put_string(con, ANSI_ESC "[2;4f" ANSI_ESC "[2D"));
+	ut_asserteq(VID_TO_POS(3 + width), priv->xcur_frac);
+	ut_assertok(vidconsole_put_string(con, "\r"));
+	ut_asserteq(VID_TO_POS(3), priv->xcur_frac);
+
+	return 0;
+}
+
+static int dm_test_video_ansi_line_start(struct unit_test_state *uts)
+{
+	return check_ansi_line_start(uts, "8x16");
+}
+
+DM_TEST(dm_test_video_ansi_line_start, UTF_SCAN_PDATA | UTF_SCAN_FDT);
+
+static int dm_test_video_ansi_line_start_hidpi(struct unit_test_state *uts)
+{
+	if (!IS_ENABLED(CONFIG_VIDEO_FONT_16X32))
+		return -EAGAIN;
+
+	return check_ansi_line_start(uts, "16x32");
+}
+
+DM_TEST(dm_test_video_ansi_line_start_hidpi, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 #endif
 
 /**
@@ -616,6 +663,20 @@ static int dm_test_video_bmp24(struct unit_test_state *uts)
 }
 DM_TEST(dm_test_video_bmp24, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 
+/* The compressed framebuffer includes the XRGB clear outside the BMP. */
+static int check_bmp32(struct unit_test_state *uts, struct udevice *dev,
+		       int size)
+{
+	struct video_priv *priv = dev_get_uclass_priv(dev);
+	const u32 *bottom = priv->fb + (priv->ysize - 1) * priv->line_length;
+
+	ut_asserteq(0xff, bottom[priv->xsize - 1] >> 24);
+	ut_asserteq(size, video_compress_fb(uts, dev, false));
+	ut_assertok(video_check_copy_fb(uts, dev));
+
+	return 0;
+}
+
 /* Test drawing a 24bpp bitmap file on a 32bpp display */
 static int dm_test_video_bmp24_32(struct unit_test_state *uts)
 {
@@ -633,10 +694,7 @@ static int dm_test_video_bmp24_32(struct unit_test_state *uts)
 			   &src_len));
 
 	ut_assertok(video_bmp_display(dev, dst, 0, 0, false));
-	ut_asserteq(6827, video_compress_fb(uts, dev, false));
-	ut_assertok(video_check_copy_fb(uts, dev));
-
-	return 0;
+	return check_bmp32(uts, dev, 5732);
 }
 DM_TEST(dm_test_video_bmp24_32, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 
@@ -652,10 +710,7 @@ static int dm_test_video_bmp32(struct unit_test_state *uts)
 	ut_assertok(read_file(uts, "tools/logos/denx.bmp", &addr));
 
 	ut_assertok(video_bmp_display(dev, addr, 0, 0, false));
-	ut_asserteq(2024, video_compress_fb(uts, dev, false));
-	ut_assertok(video_check_copy_fb(uts, dev));
-
-	return 0;
+	return check_bmp32(uts, dev, 1428);
 }
 DM_TEST(dm_test_video_bmp32, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 
@@ -689,10 +744,7 @@ static int dm_test_video_comp_bmp32(struct unit_test_state *uts)
 	ut_assertok(read_file(uts, "tools/logos/denx.bmp", &addr));
 
 	ut_assertok(video_bmp_display(dev, addr, 0, 0, false));
-	ut_asserteq(2024, video_compress_fb(uts, dev, false));
-	ut_assertok(video_check_copy_fb(uts, dev));
-
-	return 0;
+	return check_bmp32(uts, dev, 1428);
 }
 DM_TEST(dm_test_video_comp_bmp32, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 

@@ -15,6 +15,7 @@
 
 #include <cpu_func.h>
 #include <log.h>
+#include <malloc.h>
 #include <asm/byteorder.h>
 #include <usb.h>
 #include <watchdog.h>
@@ -458,6 +459,68 @@ static int event_ready(struct xhci_ctrl *ctrl)
  * @param expected	TRB type expected from Event TRB
  * Return: pointer to event trb
  */
+static void record_transfer_result_raw(union xhci_trb *event, int length,
+				       unsigned long *status_out,
+				       int *act_len_out)
+{
+	int act_len = min(length, length -
+		(int)EVENT_TRB_LEN(le32_to_cpu(event->trans_event.transfer_len)));
+	unsigned long status;
+
+	switch (GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len))) {
+	case COMP_SUCCESS:
+		BUG_ON(act_len != length);
+		/* fallthrough */
+	case COMP_SHORT_TX:
+		status = 0;
+		break;
+	case COMP_STALL:
+		status = USB_ST_STALLED;
+		break;
+	case COMP_DB_ERR:
+	case COMP_TRB_ERR:
+		status = USB_ST_BUF_ERR;
+		break;
+	case COMP_BABBLE:
+		status = USB_ST_BABBLE_DET;
+		break;
+	default:
+		status = 0x80;  /* USB_ST_TOO_LAZY_TO_MAKE_A_NEW_MACRO */
+	}
+
+	*status_out = status;
+	*act_len_out = act_len;
+}
+
+static bool xhci_stash_int_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
+{
+	u32 field = le32_to_cpu(event->trans_event.flags);
+	unsigned int slot_id = TRB_TO_SLOT_ID(field);
+	unsigned int ep_index = TRB_TO_EP_INDEX(field);
+	struct xhci_virt_device *virt_dev;
+	struct xhci_virt_ep *ep;
+
+	if (slot_id == 0 || slot_id >= MAX_HC_SLOTS || ep_index >= 31)
+		return false;
+
+	virt_dev = ctrl->devs[slot_id];
+	if (!virt_dev)
+		return false;
+
+	ep = &virt_dev->eps[ep_index];
+	if (!ep->int_pending)
+		return false;
+
+	record_transfer_result_raw(event, ep->int_len,
+				   &ep->int_status, &ep->int_act_len);
+	xhci_acknowledge_event(ctrl);
+	if (ep->int_buf)
+		xhci_inval_cache((uintptr_t)ep->int_buf, ep->int_buf_size);
+	ep->int_pending = false;
+	ep->int_ready = true;
+	return true;
+}
+
 union xhci_trb *xhci_wait_for_event(struct xhci_ctrl *ctrl, trb_type expected)
 {
 	trb_type type;
@@ -473,6 +536,9 @@ union xhci_trb *xhci_wait_for_event(struct xhci_ctrl *ctrl, trb_type expected)
 		if (type == expected ||
 		    (expected == TRB_NONE && type != TRB_PORT_STATUS))
 			return event;
+
+		if (type == TRB_TRANSFER && xhci_stash_int_event(ctrl, event))
+			continue;
 
 		if (type == TRB_PORT_STATUS)
 		/* TODO: remove this once enumeration has been reworked */
@@ -555,6 +621,7 @@ static void abort_td(struct usb_device *udev, int ep_index)
 
 	xhci_queue_command(ctrl, 0, udev->slot_id, ep_index, TRB_STOP_RING);
 
+again_abort:
 	event = xhci_wait_for_event(ctrl, TRB_NONE);
 	if (!event)
 		return;
@@ -562,6 +629,10 @@ static void abort_td(struct usb_device *udev, int ep_index)
 	type = TRB_FIELD_TO_TYPE(le32_to_cpu(event->event_cmd.flags));
 	if (type == TRB_TRANSFER) {
 		field = le32_to_cpu(event->trans_event.flags);
+		if ((TRB_TO_SLOT_ID(field) != udev->slot_id ||
+		     TRB_TO_EP_INDEX(field) != ep_index) &&
+		    xhci_stash_int_event(ctrl, event))
+			goto again_abort;
 		BUG_ON(TRB_TO_SLOT_ID(field) != udev->slot_id);
 		BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
 		BUG_ON(GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len != COMP_STOP)));
@@ -596,29 +667,7 @@ static void abort_td(struct usb_device *udev, int ep_index)
 static void record_transfer_result(struct usb_device *udev,
 				   union xhci_trb *event, int length)
 {
-	udev->act_len = min(length, length -
-		(int)EVENT_TRB_LEN(le32_to_cpu(event->trans_event.transfer_len)));
-
-	switch (GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len))) {
-	case COMP_SUCCESS:
-		BUG_ON(udev->act_len != length);
-		/* fallthrough */
-	case COMP_SHORT_TX:
-		udev->status = 0;
-		break;
-	case COMP_STALL:
-		udev->status = USB_ST_STALLED;
-		break;
-	case COMP_DB_ERR:
-	case COMP_TRB_ERR:
-		udev->status = USB_ST_BUF_ERR;
-		break;
-	case COMP_BABBLE:
-		udev->status = USB_ST_BABBLE_DET;
-		break;
-	default:
-		udev->status = 0x80;  /* USB_ST_TOO_LAZY_TO_MAKE_A_NEW_MACRO */
-	}
+	record_transfer_result_raw(event, length, &udev->status, &udev->act_len);
 }
 
 /**** Bulk and Control transfer methods ****/
@@ -811,6 +860,12 @@ again:
 		return -ETIMEDOUT;
 	}
 
+	field = le32_to_cpu(event->trans_event.flags);
+	if ((TRB_TO_SLOT_ID(field) != slot_id ||
+	     TRB_TO_EP_INDEX(field) != ep_index) &&
+	    xhci_stash_int_event(ctrl, event))
+		goto again;
+
 	if ((uintptr_t)(le64_to_cpu(event->trans_event.buffer)) !=
 	    (uintptr_t)last_transfer_trb_addr) {
 		available_length -=
@@ -819,7 +874,6 @@ again:
 		goto again;
 	}
 
-	field = le32_to_cpu(event->trans_event.flags);
 	BUG_ON(TRB_TO_SLOT_ID(field) != slot_id);
 	BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
 
@@ -827,6 +881,156 @@ again:
 	xhci_acknowledge_event(ctrl);
 	xhci_inval_cache((uintptr_t)buffer, length);
 	xhci_dma_unmap(ctrl, buf_64, length);
+
+	return (udev->status != USB_ST_NOT_PROC) ? 0 : -1;
+}
+
+static void xhci_drain_int_events(struct xhci_ctrl *ctrl)
+{
+	while (event_ready(ctrl)) {
+		union xhci_trb *event = ctrl->event_ring->dequeue;
+		trb_type type = TRB_FIELD_TO_TYPE(le32_to_cpu(event->event_cmd.flags));
+
+		if (type == TRB_TRANSFER && xhci_stash_int_event(ctrl, event))
+			continue;
+		if (type == TRB_PORT_STATUS) {
+			BUG_ON(GET_COMP_CODE(le32_to_cpu(event->generic.field[2])) !=
+			       COMP_SUCCESS);
+			xhci_acknowledge_event(ctrl);
+			continue;
+		}
+		break;
+	}
+}
+
+static int xhci_int_arm(struct usb_device *udev, unsigned long pipe, int length)
+{
+	struct xhci_ctrl *ctrl = xhci_get_ctrl(udev);
+	int slot_id = udev->slot_id;
+	int ep_index = usb_pipe_ep_index(pipe);
+	struct xhci_virt_device *virt_dev = ctrl->devs[slot_id];
+	struct xhci_virt_ep *ep;
+	struct xhci_ep_ctx *ep_ctx;
+	struct xhci_ring *ring;
+	struct xhci_generic_trb *start_trb;
+	int start_cycle, ret;
+	u32 trb_fields[4];
+	u32 field, length_field;
+
+	if (!virt_dev)
+		return -EINVAL;
+
+	ep = &virt_dev->eps[ep_index];
+	ring = ep->ring;
+	if (!ring)
+		return -EINVAL;
+
+	if (!ep->int_buf || ep->int_buf_size < length) {
+		size_t align = max_t(size_t, XHCI_ALIGNMENT, ARCH_DMA_MINALIGN);
+		size_t alloc_sz = ALIGN(max(length, 64), align);
+		void *new_buf;
+
+		if (ep->int_buf) {
+			xhci_dma_unmap(ctrl, ep->int_dma, ep->int_buf_size);
+			free(ep->int_buf);
+			ep->int_buf = NULL;
+			ep->int_buf_size = 0;
+		}
+		new_buf = memalign(align, alloc_sz);
+		if (!new_buf)
+			return -ENOMEM;
+		memset(new_buf, 0, alloc_sz);
+		ep->int_buf = new_buf;
+		ep->int_buf_size = alloc_sz;
+		ep->int_dma = xhci_dma_map(ctrl, new_buf, alloc_sz);
+	}
+
+	xhci_inval_cache((uintptr_t)virt_dev->out_ctx->bytes,
+			 virt_dev->out_ctx->size);
+	ep_ctx = xhci_get_ep_ctx(ctrl, virt_dev->out_ctx, ep_index);
+
+	ret = prepare_ring(ctrl, ring,
+			   le32_to_cpu(ep_ctx->ep_info) & EP_STATE_MASK);
+	if (ret < 0)
+		return ret;
+
+	xhci_flush_cache((uintptr_t)ep->int_buf, ep->int_buf_size);
+
+	start_trb = &ring->enqueue->generic;
+	start_cycle = ring->cycle_state;
+
+	field = TRB_IOC | TRB_ISP | TRB_TYPE(TRB_NORMAL);
+	if (start_cycle == 0)
+		field |= TRB_CYCLE;
+
+	length_field = TRB_LEN(length) | TRB_TD_SIZE((u32)0) | TRB_INTR_TARGET(0);
+
+	trb_fields[0] = lower_32_bits(ep->int_dma);
+	trb_fields[1] = upper_32_bits(ep->int_dma);
+	trb_fields[2] = length_field;
+	trb_fields[3] = field;
+
+	queue_trb(ctrl, ring, false, trb_fields);
+	giveback_first_trb(udev, ep_index, start_cycle, start_trb);
+
+	ep->int_len = length;
+	ep->int_pending = true;
+	return 0;
+}
+
+int xhci_int_tx(struct usb_device *udev, unsigned long pipe,
+		int length, void *buffer, bool nonblock)
+{
+	struct xhci_ctrl *ctrl = xhci_get_ctrl(udev);
+	int slot_id = udev->slot_id;
+	int ep_index = usb_pipe_ep_index(pipe);
+	struct xhci_virt_device *virt_dev;
+	struct xhci_virt_ep *ep;
+	int copy_len, ret;
+
+	if (slot_id <= 0 || slot_id >= MAX_HC_SLOTS ||
+	    ep_index < 0 || ep_index >= 31)
+		return -EINVAL;
+
+	virt_dev = ctrl->devs[slot_id];
+	if (!virt_dev)
+		return -EINVAL;
+	ep = &virt_dev->eps[ep_index];
+
+	if (!nonblock || !usb_pipein(pipe) || length <= 0 ||
+	    length > TRB_MAX_BUFF_SIZE) {
+		if (ep->int_pending) {
+			abort_td(udev, ep_index);
+			ep->int_pending = false;
+		}
+		ep->int_ready = false;
+		return xhci_bulk_tx(udev, pipe, length, buffer);
+	}
+
+	xhci_drain_int_events(ctrl);
+
+	if (!ep->int_ready && !ep->int_pending) {
+		ret = xhci_int_arm(udev, pipe, length);
+		if (ret < 0)
+			return ret;
+		xhci_drain_int_events(ctrl);
+	}
+
+	if (!ep->int_ready)
+		return -EAGAIN;
+
+	copy_len = min(length, ep->int_act_len);
+	if (copy_len > 0 && ep->int_buf)
+		memcpy(buffer, ep->int_buf, copy_len);
+	udev->status = ep->int_status;
+	udev->act_len = copy_len;
+	ep->int_ready = false;
+
+	if (udev->status == USB_ST_STALLED)
+		reset_ep(udev, ep_index);
+
+	/* Keep an interrupt IN TRB armed so key events between polls are not lost */
+	xhci_int_arm(udev, pipe, length);
 
 	return (udev->status != USB_ST_NOT_PROC) ? 0 : -1;
 }
@@ -1006,10 +1210,15 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 
 	giveback_first_trb(udev, ep_index, start_cycle, start_trb);
 
+again_ctrl:
 	event = xhci_wait_for_event(ctrl, TRB_TRANSFER);
 	if (!event)
 		goto abort;
 	field = le32_to_cpu(event->trans_event.flags);
+	if ((TRB_TO_SLOT_ID(field) != slot_id ||
+	     TRB_TO_EP_INDEX(field) != ep_index) &&
+	    xhci_stash_int_event(ctrl, event))
+		goto again_ctrl;
 
 	BUG_ON(TRB_TO_SLOT_ID(field) != slot_id);
 	BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
@@ -1030,9 +1239,15 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 	if (GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len))
 			== COMP_SHORT_TX) {
 		/* Short data stage, clear up additional status stage event */
+again_ctrl_status:
 		event = xhci_wait_for_event(ctrl, TRB_TRANSFER);
 		if (!event)
 			goto abort;
+		field = le32_to_cpu(event->trans_event.flags);
+		if ((TRB_TO_SLOT_ID(field) != slot_id ||
+		     TRB_TO_EP_INDEX(field) != ep_index) &&
+		    xhci_stash_int_event(ctrl, event))
+			goto again_ctrl_status;
 		BUG_ON(TRB_TO_SLOT_ID(field) != slot_id);
 		BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
 		xhci_acknowledge_event(ctrl);

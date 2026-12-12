@@ -160,9 +160,16 @@ static void xhci_free_virt_devices(struct xhci_ctrl *ctrl)
 
 		ctrl->dcbaa->dev_context_ptrs[slot_id] = 0;
 
-		for (i = 0; i < 31; ++i)
+		for (i = 0; i < 31; ++i) {
+			if (virt_dev->eps[i].int_buf) {
+				xhci_dma_unmap(ctrl, virt_dev->eps[i].int_dma,
+					       virt_dev->eps[i].int_buf_size);
+				free(virt_dev->eps[i].int_buf);
+				virt_dev->eps[i].int_buf = NULL;
+			}
 			if (virt_dev->eps[i].ring)
 				xhci_ring_free(ctrl, virt_dev->eps[i].ring);
+		}
 
 		if (virt_dev->in_ctx)
 			xhci_free_container_ctx(ctrl, virt_dev->in_ctx);

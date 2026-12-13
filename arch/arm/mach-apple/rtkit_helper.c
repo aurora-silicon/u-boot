@@ -14,11 +14,14 @@
 #include <reset.h>
 #include <linux/libfdt.h>
 
+#include <asm/global_data.h>
 #include <asm/io.h>
 #include <asm/arch/dart.h>
 #include <asm/arch/rtkit.h>
 #include <linux/iopoll.h>
 #include <linux/sizes.h>
+
+DECLARE_GLOBAL_DATA_PTR;
 
 /* ASC registers */
 #define REG_CPU_CTRL		0x0044
@@ -61,28 +64,56 @@ struct rtkit_helper_priv {
 	bool input_ready;
 };
 
-/* J613 retains the first MTP epoch, with OSLog in SRAM. */
-static bool rtkit_helper_j613_handoff(struct udevice *dev)
+/*
+ * apple,rtkit-keep-running: the board device tree says this helper's firmware
+ * cannot be restarted once quiesced (J613; J413 on macOS 27 firmware), so its
+ * first epoch goes to the OS running, with OSLog in SRAM and an inventory of
+ * the live buffers. Whether the handoff can happen is then up to the DART
+ * (bypass) and the session itself (rtkit_helper_fdt_publish()).
+ */
+bool apple_rtkit_helper_keeps_running(ofnode node)
 {
-	return of_machine_is_compatible("apple,j613") &&
-	       device_is_compatible(dev, "apple,t8122-rtk-helper-asc4");
+	return ofnode_read_bool(node, "apple,rtkit-keep-running");
+}
+
+bool apple_rtkit_helper_any_keeps_running(void)
+{
+	ofnode node;
+
+	ofnode_for_each_compatible_node(node, "apple,mtp")
+		if (ofnode_is_enabled(node) && apple_rtkit_helper_keeps_running(node))
+			return true;
+	return false;
+}
+
+static bool rtkit_helper_inventory_handoff(struct udevice *dev)
+{
+	return apple_rtkit_helper_keeps_running(dev_ofnode(dev));
 }
 
 static bool rtkit_helper_uses_dram(struct udevice *dev)
 {
 	return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
 	       (device_is_compatible(dev, "apple,t8140-rtk-helper-asc4") ||
-		(of_machine_is_compatible("apple,j614s") &&
-		 device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")));
+		device_is_compatible(dev, "apple,t6041-rtk-helper-asc4"));
 }
 
-/* J713 and J614s Linux consume the initialized session without owning its RTKit epoch. */
-static bool rtkit_helper_j713_handoff(struct udevice *dev)
+/*
+ * The retained form: Linux consumes the initialized session without owning
+ * its RTKit epoch. Every T6040/T6041 MTP gets it (both are apple,t6041-mtp,
+ * and Linux keys its adoption on that compatible, not on the board); the
+ * T8132 MTP only on the J713.
+ */
+bool apple_rtkit_helper_retained(ofnode node)
 {
 	return (of_machine_is_compatible("apple,j713") &&
-		device_is_compatible(dev, "apple,t8132-rtk-helper-asc4")) ||
-	       (of_machine_is_compatible("apple,j614s") &&
-		device_is_compatible(dev, "apple,t6041-rtk-helper-asc4"));
+		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+}
+
+static bool rtkit_helper_j713_handoff(struct udevice *dev)
+{
+	return apple_rtkit_helper_retained(dev_ofnode(dev));
 }
 
 static void rtkit_helper_read_dma_window(struct udevice *dev)
@@ -94,10 +125,22 @@ static void rtkit_helper_read_dma_window(struct udevice *dev)
 	if (dev_read_phandle_with_args(dev, "iommus", "#iommu-cells", 0, 0,
 				       &args))
 		return;
+	/*
+	 * apple,dma-range describes the DART's translated IOVA window.  In
+	 * bypass mode the coprocessor addresses physical RAM directly, so
+	 * only clamp physical allocations when that window overlaps DRAM
+	 * (e.g. T8122/T8140 RAM at 0x10000000000, not T8112 where a 32-bit
+	 * translated window [0x4000, 0xffff4000) lies below RAM at 0x800000000).
+	 */
 	if (!ofnode_read_u64_array(args.node, "apple,dma-range", range, 2) &&
 	    range[1] && range[0] <= (u64)-1 - range[1]) {
-		priv->dma_start = range[0];
-		priv->dma_end = range[0] + range[1];
+		u64 start = range[0];
+		u64 end = range[0] + range[1];
+
+		if (start < gd->ram_top && end > gd->ram_base) {
+			priv->dma_start = start;
+			priv->dma_end = end;
+		}
 	}
 
 	/* A live handoff additionally needs the DART left in bypass. */
@@ -207,13 +250,12 @@ static void shmem_destroy(void *cookie, struct apple_rtkit_buffer *buf) {
 
 /*
  * Keep T8140 MTP and its DART untouched in the default build.  Never touch
- * T6040 MTP except for the J614s retained handoff.
+ * the T6040/T6041 MTP except for its retained handoff.
  */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
 	if (ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4"))
-		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-		       of_machine_is_compatible("apple,j614s");
+		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
 
 	return !ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
 	       IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
@@ -239,14 +281,14 @@ static int rtkit_helper_probe(struct udevice *dev)
 		return ret;
 
 	if (rtkit_helper_uses_dram(dev) || rtkit_helper_j713_handoff(dev) ||
-	    rtkit_helper_j613_handoff(dev))
+	    rtkit_helper_inventory_handoff(dev))
 		rtkit_helper_read_dma_window(dev);
 
-	if (of_machine_is_compatible("apple,j614s") &&
-	    device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
+	/* Checked before the start: this firmware cannot be started twice. */
+	if (device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
 		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
 		if (ret) {
-			printf("J614s: MTP DART bypass unavailable (%d)\n", ret);
+			printf("T6041: MTP DART bypass unavailable (%d)\n", ret);
 			return ret;
 		}
 	}
@@ -323,7 +365,7 @@ static int rtkit_helper_remove(struct udevice *dev)
 		/* A published J713 inventory already promises a running session.
 		 * Removal errors alone cannot stop EFI/booti from entering Linux. */
 		if (ret && (rtkit_helper_j713_handoff(dev) ||
-			    rtkit_helper_j613_handoff(dev)))
+			    rtkit_helper_inventory_handoff(dev)))
 			panic("MTP: refusing OS entry after DART retention error %d", ret);
 		if (ret)
 			goto stop;
@@ -520,7 +562,7 @@ static int rtkit_helper_fdt_publish(struct udevice *dev, void *blob)
 	struct apple_rtkit_buffer buffers[4];
 	int count;
 
-	if ((rtkit_helper_j613_handoff(dev) && !priv->input_ready) ||
+	if ((rtkit_helper_inventory_handoff(dev) && !priv->input_ready) ||
 	    !priv->rtk || !priv->dart || !priv->nbufs ||
 	    priv->nbufs > RTKIT_HELPER_MAX_BUFS)
 		return -ENODEV;
@@ -585,7 +627,7 @@ static int rtkit_helper_fdt_publish(struct udevice *dev, void *blob)
 			       priv->dart_sid))
 		return -ENOSPC;
 
-	if (rtkit_helper_j613_handoff(dev)) {
+	if (rtkit_helper_inventory_handoff(dev)) {
 		count = apple_rtkit_get_buffers(priv->rtk, buffers, ARRAY_SIZE(buffers));
 		if (count != ARRAY_SIZE(buffers))
 			return count < 0 ? count : -EINVAL;
@@ -628,7 +670,7 @@ int apple_rtkit_helper_fdt_fixup(void *blob)
 		if (dev->driver != DM_DRIVER_GET(rtkit_helper) ||
 		    !device_active(dev) ||
 		    (!rtkit_helper_uses_dram(dev) && !rtkit_helper_j713_handoff(dev) &&
-		     !rtkit_helper_j613_handoff(dev)))
+		     !rtkit_helper_inventory_handoff(dev)))
 			continue;
 
 		priv = dev_get_priv(dev);
@@ -655,8 +697,8 @@ int apple_rtkit_helper_fdt_fixup(void *blob)
 				priv->published_fdt = blob;
 		}
 		free(scratch);
-		if (ret && rtkit_helper_j613_handoff(dev))
-			panic("J613 MTP handoff publication failed: %d", ret);
+		if (ret && rtkit_helper_inventory_handoff(dev))
+			panic("MTP handoff publication failed: %d", ret);
 		if (ret && was_published) {
 			/* The prior EFI table may still be selected after a later
 			 * candidate fixup fails. Its buffers/DART/session stay live. */

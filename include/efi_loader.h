@@ -620,6 +620,8 @@ void *efi_get_configuration_table(const efi_guid_t *guid);
 /* Record a loaded EFI image in /chosen/aurora,boot-security of the OS FDT */
 void efi_aurora_measure(const void *efi, size_t efi_size, bool authenticated);
 void efi_aurora_flush(void *fdt);
+/* FDT space every efi_aurora_measure() record of one boot fits in */
+#define EFI_AURORA_FDT_ROOM	0x1000
 /* Install device tree */
 efi_status_t efi_install_fdt(void *fdt);
 /* Install initrd */
@@ -1140,6 +1142,8 @@ struct efi_signature_store *efi_sigstore_parse_sigdb(u16 *name);
 
 bool efi_secure_boot_enabled(void);
 bool efi_secure_boot_audit(void);
+/* Whether the platform requires Secure Boot to refuse rather than audit. */
+bool efi_aurora_enforce_policy(void);
 
 bool efi_capsule_auth_enabled(void);
 

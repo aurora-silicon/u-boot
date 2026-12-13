@@ -404,6 +404,40 @@ static int apple_mtp_kbd_check(struct input_config *input)
 	return 0;
 }
 
+/* Whether the keyboard's helper is a T8142 MTP. */
+static bool apple_mtp_kbd_t8142(struct udevice *dev)
+{
+	u32 phandle;
+
+	if (dev_read_u32(dev, "apple,helper-cpu", &phandle) < 0)
+		return false;
+	return ofnode_device_is_compatible(ofnode_get_by_phandle(phandle),
+					   "apple,t8142-mtp");
+}
+
+/* Whether the OS adopts the keyboard's helper running, so U-Boot must
+ * not start and stop it (the kernel's apple,rtkit-keep-running binding).
+ */
+static bool apple_mtp_kbd_keep_running(struct udevice *dev)
+{
+	u32 phandle;
+
+	if (dev_read_u32(dev, "apple,helper-cpu", &phandle) < 0)
+		return false;
+	return ofnode_read_bool(ofnode_get_by_phandle(phandle),
+				"apple,rtkit-keep-running");
+}
+
+/* Whether the keyboard's helper goes to the OS in the retained form. */
+static bool apple_mtp_kbd_retained(struct udevice *dev)
+{
+	u32 phandle;
+
+	if (dev_read_u32(dev, "apple,helper-cpu", &phandle) < 0)
+		return false;
+	return apple_rtkit_helper_retained(ofnode_get_by_phandle(phandle));
+}
+
 static int get_rtkit_helper(struct udevice *dev)
 {
 	struct apple_mtp_kbd_priv *priv = dev_get_priv(dev);
@@ -416,8 +450,7 @@ static int get_rtkit_helper(struct udevice *dev)
 		return ret;
 
 	of_mtp = ofnode_get_by_phandle(phandle);
-	if (of_machine_is_compatible("apple,j713") ||
-	    of_machine_is_compatible("apple,j614s")) {
+	if (apple_rtkit_helper_retained(of_mtp)) {
 		/* Never retry an unprepared or failed retained coprocessor boot. */
 		ret = uclass_find_device_by_ofnode(UCLASS_MISC, of_mtp, &priv->helper);
 		if (ret)
@@ -431,6 +464,22 @@ static int get_rtkit_helper(struct udevice *dev)
 	return 0;
 }
 
+/*
+ * The earlier stage hands an MTP to the OS halted when the device tree names
+ * it, by its ADT path, in /chosen/linux-enablement-mac,dapf-halted-handoff.
+ * The OS then cold-starts it, and MTP firmware that has run once does not
+ * survive a second start, so U-Boot must not start it either.
+ */
+static bool apple_mtp_halted_for_os(void)
+{
+	ofnode chosen = ofnode_path("/chosen");
+
+	return ofnode_valid(chosen) &&
+	       ofnode_stringlist_search(chosen,
+					"linux-enablement-mac,dapf-halted-handoff",
+					"/arm-io/mtp") >= 0;
+}
+
 static int apple_mtp_kbd_probe(struct udevice *dev)
 {
 	struct apple_mtp_kbd_priv *priv = dev_get_priv(dev);
@@ -442,16 +491,24 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	fdt_addr_t reg;
 
 	/*
-	 * J813 and J604 cannot restart MTP after U-Boot shuts it down, and Linux
-	 * wakes the T6050 MTP from the state iBoot left it in. J713 retains its
-	 * running helper and replays discovery packets to Linux at OS handoff.
+	 * iBoot starts the T8142 MTP before the OS, and its firmware cannot be
+	 * started again once U-Boot shuts it down, so it is left to the OS
+	 * untouched. An MTP handed to the OS halted (J604, J715) is left alone
+	 * too, and Linux wakes the T6050 MTP from the state iBoot left it in.
+	 * Leave the T6020 MTP to the OS too, since its 27.2 stub firmware
+	 * crashes on restart if U-Boot starts and stops the helper. An MTP
+	 * the OS adopts running (apple,rtkit-keep-running, e.g. the T6030 on
+	 * the 27.2 stub) is left to the OS the same way, gated by its DT
+	 * instead of the machine name.
+	 * J713 and every T6040/T6041 laptop retain their running helper and
+	 * replay discovery packets to Linux at OS handoff.
 	 */
-	if (of_machine_is_compatible("apple,j813") ||
-	    of_machine_is_compatible("apple,j604") ||
+	if (apple_mtp_kbd_t8142(dev) || apple_mtp_halted_for_os() ||
+	    apple_mtp_kbd_keep_running(dev) ||
+	    of_machine_is_compatible("apple,t6020") ||
 	    of_machine_is_compatible("apple,t6050"))
 		return -ENODEV;
-	priv->j713 = of_machine_is_compatible("apple,j713") ||
-		     of_machine_is_compatible("apple,j614s");
+	priv->j713 = apple_mtp_kbd_retained(dev);
 	if (priv->j713) {
 		ret = get_rtkit_helper(dev);
 		if (ret)
@@ -518,10 +575,9 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	 * Discovery framing is independent of the optional STM identity service.
 	 * Preserve every INIT packet for Linux, including STM and trackpad.
 	 */
-	priv->announce = dev_read_bool(dev, "apple,no-stm") ||
-			 of_machine_is_compatible("apple,j713") ||
-			 of_machine_is_compatible("apple,j614s") ||
-			 of_machine_is_compatible("apple,j613");
+	priv->announce = dev_read_bool(dev, "apple,no-stm") || priv->j713 ||
+			 (priv->helper &&
+			  apple_rtkit_helper_keeps_running(dev_ofnode(priv->helper)));
 	if (priv->announce) {
 		priv->pkt = malloc(DCHID_MAX_PKT);
 		if (!priv->pkt) {

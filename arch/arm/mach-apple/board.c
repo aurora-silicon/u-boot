@@ -6,8 +6,11 @@
 #include <dm.h>
 #include <dm/uclass-internal.h>
 #include <command.h>
+#include <console.h>
 #include <efi_loader.h>
+#include <efi_variable.h>
 #include <env.h>
+#include <env_internal.h>
 #include <fs.h>
 #include <u-boot/uuid.h>
 #include <lmb.h>
@@ -20,6 +23,7 @@
 #include <asm/armv8/mmu.h>
 #include <asm/global_data.h>
 #include <asm/io.h>
+#include <asm/sections.h>
 #include <asm/system.h>
 #include <asm/arch/rtkit.h>
 #include <asm/arch/j713_fdt.h>
@@ -1297,7 +1301,8 @@ u64 get_page_table_size(void)
 
 /*
  * The ESP U-Boot boots from, as "dev:part".  It is the ESP that the boot
- * loader names in /chosen/asahi,efi-system-partition.
+ * loader names in /chosen/aurora,efi-system-partition (falling back to
+ * /chosen/asahi,efi-system-partition; LEGACY-ASAHI(2027-02-28)).
  *
  * Another ESP is used only when the named one does not belong to an
  * install: it is not on the disk, U-Boot cannot read it, or it holds
@@ -1314,6 +1319,71 @@ u64 get_page_table_size(void)
  */
 #define ASAHI_EFI_LOADER	"EFI/BOOT/BOOTAA64.EFI"
 #define ASAHI_VENDORFW		"vendorfw/firmware.cpio"
+
+static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
+{
+	const char *uuid;
+	int len;
+
+	uuid = ofnode_get_property(node, prop, &len);
+	if (!uuid || len <= UUID_STR_LEN || !memchr(uuid, '\0', len))
+		return NULL;
+	if (!uuid_str_valid(uuid))
+		return NULL;
+	return uuid;
+}
+
+static void aurora_chosen_esp_uuids(const char **aurora_uuid,
+				    const char **legacy_uuid)
+{
+	ofnode node;
+
+	*aurora_uuid = NULL;
+	*legacy_uuid = NULL;
+
+	node = ofnode_path("/chosen");
+	if (!ofnode_valid(node))
+		return;
+
+	*aurora_uuid = aurora_chosen_valid_uuid(node,
+						"aurora,efi-system-partition");
+	/* LEGACY-ASAHI(2027-02-28): accept asahi, fallback during transition */
+	*legacy_uuid = aurora_chosen_valid_uuid(node,
+						"asahi,efi-system-partition");
+}
+
+static bool aurora_esp_uuid_on_nvme(const char *uuid)
+{
+	struct disk_partition info;
+	struct blk_desc *nvme_blk;
+	struct udevice *dev;
+	int devnum, p;
+
+	if (!uuid)
+		return false;
+
+	for (devnum = 0; ; devnum++) {
+		nvme_blk = blk_get_devnum_by_uclass_id(UCLASS_NVME, devnum);
+		if (!nvme_blk)
+			break;
+
+		dev = dev_get_parent(nvme_blk->bdev);
+		if (!IS_ENABLED(CONFIG_NVME_APPLE) ||
+		    dev->driver != DM_DRIVER_GET(apple_nvme))
+			continue;
+
+		for (p = 1; p <= MAX_SEARCH_PARTITIONS; p++) {
+			if (part_get_info(nvme_blk, p, &info) < 0)
+				break;
+			if (!(info.bootable & PART_EFI_SYSTEM_PARTITION))
+				continue;
+			if (!strcasecmp(uuid, info.uuid))
+				return true;
+		}
+	}
+
+	return false;
+}
 
 /* What one disk holds, as seen by asahi_esp_devpart(). */
 struct asahi_esp_scan {
@@ -1376,14 +1446,15 @@ static char *asahi_esp_devpart(void)
 	enum asahi_esp_choice choice;
 	struct disk_partition info;
 	struct blk_desc *nvme_blk;
+	const char *aurora_uuid = NULL;
+	const char *legacy_uuid = NULL;
 	const char *uuid = NULL;
-	int devnum, len, p, part;
+	int devnum, p, part;
 	char named_uuid[UUID_STR_LEN + 1];
 	char other_uuid[UUID_STR_LEN + 1];
 	char first_uuid[UUID_STR_LEN + 1];
 	static char devpart[64];
 	struct udevice *dev;
-	ofnode node;
 
 	if (devpart[0])
 		return devpart;
@@ -1392,23 +1463,24 @@ static char *asahi_esp_devpart(void)
 	if (of_machine_is_compatible("apple,t8152"))
 		return devpart;
 
-	node = ofnode_path("/chosen");
-	if (ofnode_valid(node)) {
-		uuid = ofnode_get_property(node, "asahi,efi-system-partition",
-					   &len);
-	}
+	aurora_chosen_esp_uuids(&aurora_uuid, &legacy_uuid);
 
 	nvme_scan_namespace();
+	if (aurora_uuid && aurora_esp_uuid_on_nvme(aurora_uuid))
+		uuid = aurora_uuid;
+	else if (legacy_uuid && aurora_esp_uuid_on_nvme(legacy_uuid))
+		uuid = legacy_uuid;
+	else
+		uuid = aurora_uuid ? aurora_uuid : legacy_uuid;
 	for (devnum = 0, part = 0; ; devnum++) {
 		nvme_blk = blk_get_devnum_by_uclass_id(UCLASS_NVME, devnum);
 		if (!nvme_blk)
 			break;
 
 		dev = dev_get_parent(nvme_blk->bdev);
-		if (!device_is_compatible(dev, "apple,nvme-ans2") &&
-		    !device_is_compatible(dev, "apple,t8132-nvme-ans2") &&
-		    !device_is_compatible(dev, "apple,t6041-nvme-ans2") &&
-		    !device_is_compatible(dev, "apple,t6050-nvme-ans2"))
+		/* Every internal Apple controller, whatever its compatible. */
+		if (!IS_ENABLED(CONFIG_NVME_APPLE) ||
+		    dev->driver != DM_DRIVER_GET(apple_nvme))
 			continue;
 
 		memset(&scan, 0, sizeof(scan));
@@ -1495,6 +1567,136 @@ const char *env_fat_get_intf(void)
 char *env_fat_get_dev_part(void)
 {
 	return asahi_esp_devpart();
+}
+
+/*
+ * Aura's enforce policy.
+ *
+ * aura records what each boot stage checked in /chosen/aurora,boot-security
+ * of the devicetree it hands over. When any stage enforced, or the record
+ * says the chain up to here was verified, the boot stays on a verified
+ * path: U-Boot itself was checked, but what it reads from the ESP is not,
+ * so it must not read its saved environment, offer a console, or start
+ * anything UEFI Secure Boot did not verify, audit build or not. The keys
+ * come from the variable seed built into this image
+ * (CONFIG_EFI_VARIABLES_PRESEED), which aurora-secboot fills before it
+ * signs Stage 2.
+ */
+static bool apple_boot_enforced(void)
+{
+	ofnode node, entry;
+	const char *val;
+
+	node = ofnode_path("/chosen/aurora,boot-security");
+	if (!ofnode_valid(node))
+		return false;
+
+	val = ofnode_read_string(node, "policy");
+	if (val && !strcmp(val, "enforce"))
+		return true;
+	val = ofnode_read_string(node, "state");
+	if (val && !strcmp(val, "verified"))
+		return true;
+	ofnode_for_each_subnode(entry, node) {
+		val = ofnode_read_string(entry, "policy");
+		if (val && !strcmp(val, "enforce"))
+			return true;
+	}
+
+	return false;
+}
+
+/* Secure Boot refuses, rather than audits, under an enforcing aura. */
+bool efi_aurora_enforce_policy(void)
+{
+	return apple_boot_enforced();
+}
+
+/*
+ * A saved environment on the ESP could change the boot, so under the
+ * enforce policy the built-in one is used and nothing is saved. Otherwise
+ * the locations are the build's: a FAT build reads and writes uboot.env as
+ * before, without the nowhere location as a fallback.
+ */
+enum env_location env_get_location(enum env_operation op, int prio)
+{
+	enum env_location loc;
+
+	if (CONFIG_IS_ENABLED(ENV_IS_NOWHERE) && apple_boot_enforced())
+		return prio ? ENVL_UNKNOWN : ENVL_NOWHERE;
+
+	loc = arch_env_get_location(op, prio);
+	if (IS_ENABLED(CONFIG_ENV_IS_IN_FAT) && loc == ENVL_NOWHERE)
+		return ENVL_UNKNOWN;
+	return loc;
+}
+
+/* Whether the built-in variable seed enrols a platform key. */
+static bool apple_seed_has_pk(void)
+{
+#if CONFIG_IS_ENABLED(EFI_VARIABLES_PRESEED)
+	const struct efi_var_file *file = (void *)__efi_var_file_begin;
+	const struct efi_var_entry *var;
+	const u8 *end, *data;
+	static const u16 pk[] = u"PK";
+
+	if (file->magic != EFI_VAR_FILE_MAGIC ||
+	    file->length < sizeof(*file) || file->length > EFI_VAR_BUF_SIZE)
+		return false;
+
+	end = (const u8 *)file + file->length;
+	for (var = file->var; (const u8 *)(var + 1) < end;
+	     var = (void *)ALIGN((uintptr_t)data + var->length, 8)) {
+		size_t room = (end - (const u8 *)var->name) / sizeof(u16);
+		size_t len = u16_strnlen(var->name, room);
+
+		if (len == room)
+			return false;
+		data = (const u8 *)(var->name + len + 1);
+		if (var->length > end - data)
+			return false;
+		if (var->length && !u16_strcmp(var->name, pk) &&
+		    !guidcmp(&var->guid, &efi_global_variable_guid))
+			return true;
+	}
+#endif
+
+	return false;
+}
+
+/*
+ * The only boot under the enforce policy: the removable-media EFI path of
+ * the internal ESP, which on the secure path is a signed UKI, started with
+ * UEFI Secure Boot in force. Anything else, or a return, resets.
+ */
+static const char * const enforced_env[][2] = {
+	{ "aurora_secure_boot",
+	  "echo AURORA_UBOOT_SECURE: verified EFI on internal ESP; "
+	  "if test -n \"${fw_dev_part}\"; then "
+	  "load nvme ${fw_dev_part} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI && "
+	  "bootefi ${kernel_addr_r} ${fdtcontroladdr}; fi; "
+	  "echo AURORA_UBOOT_SECURE_FAIL: no verified EFI application started; "
+	  "sleep 10; reset" },
+	{ "aurora_secure_nokeys",
+	  "echo AURORA_UBOOT_SECURE_FAIL: aura enforces, but this U-Boot "
+	  "carries no Secure Boot keys; sleep 10; reset" },
+};
+
+static void apple_enforced_late_init(void)
+{
+	bool ok = IS_ENABLED(CONFIG_EFI_SECURE_BOOT) &&
+		  CONFIG_IS_ENABLED(ENV_IS_NOWHERE) && apple_seed_has_pk();
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(enforced_env); i++)
+		env_set(enforced_env[i][0], enforced_env[i][1]);
+
+	env_set("bootcmd", ok ? "run aurora_secure_boot; reset" :
+		"run aurora_secure_nokeys; reset");
+	/* Boot at once, without looking for a key, and never stop on Ctrl-C. */
+	env_set("bootdelay", "-2");
+	env_set("preboot", "");
+	disable_ctrlc(1);
 }
 
 #define KERNEL_COMP_SIZE	SZ_128M
@@ -1610,18 +1812,26 @@ static void apple_efi_late_init(bool start_keyboard)
 	apple_loader_initrd(chosen);
 }
 
-/* Prepare the live helper before the keyboard console consumes discovery. */
-static int j713_prepare_input(void)
+/* The enabled MTP whose running session the OS takes in the retained form. */
+static ofnode apple_retained_mtp(void)
 {
-	ofnode node, input;
+	ofnode node;
+
+	ofnode_for_each_compatible_node(node, "apple,mtp")
+		if (ofnode_is_enabled(node) && apple_rtkit_helper_retained(node))
+			return node;
+	return ofnode_null();
+}
+
+/* Prepare the live helper before the keyboard console consumes discovery. */
+static int j713_prepare_input(ofnode node)
+{
+	ofnode input;
 	struct udevice *helper;
 	fdt_addr_t data;
 	ulong start;
 	int ret, index;
 
-	node = ofnode_by_compatible(ofnode_null(),
-		of_machine_is_compatible("apple,j614s") ?
-		"apple,t6041-rtk-helper-asc4" : "apple,t8132-rtk-helper-asc4");
 	if (!ofnode_valid(node))
 		return -ENODEV;
 	ret = uclass_get_device_by_ofnode(UCLASS_MISC, node, &helper);
@@ -1687,28 +1897,33 @@ static void apple_typec_late_init(void)
 int board_late_init(void)
 {
 	bool start_keyboard = true;
+	ofnode retained = ofnode_null();
 	u32 status = 0;
 	phys_addr_t addr;
 
 	env_set("storage_interface", blk_get_uclass_name(UCLASS_NVME));
 	env_set("fw_dev_part", asahi_esp_devpart());
 
-	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-	    (of_machine_is_compatible("apple,j713") ||
-	     of_machine_is_compatible("apple,j614s"))) {
-		int ret = j713_prepare_input();
+	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+		retained = apple_retained_mtp();
+	if (ofnode_valid(retained)) {
+		int ret = j713_prepare_input(retained);
 
 		start_keyboard = !ret;
 		if (ret)
 			printf("MTP: input unavailable (%d); continuing boot\n", ret);
-	}
-	/* T6040 and T6041 stay with Linux except for the J614s retained handoff. */
-	if ((of_machine_is_compatible("apple,t6040") &&
-	     !of_machine_is_compatible("apple,j614s")) ||
-	    of_machine_is_compatible("apple,t6041") ||
-	    of_machine_is_compatible("apple,t6050"))
+	} else if (of_machine_is_compatible("apple,t6040") ||
+		   of_machine_is_compatible("apple,t6041") ||
+		   of_machine_is_compatible("apple,t6050")) {
+		/*
+		 * No retained handoff: a T6040/T6041 without an enabled MTP
+		 * (the desktops), and the T6050, whose MTP stays with Linux.
+		 */
 		start_keyboard = false;
-	if (of_machine_is_compatible("apple,j613") ||
+	}
+	/* A helper the OS adopts running is started for U-Boot's keyboard too. */
+	if (apple_rtkit_helper_any_keeps_running() ||
+	    of_machine_is_compatible("apple,j613") ||
 	    of_machine_is_compatible("apple,t8140") ||
 	    of_machine_is_compatible("apple,t8132") ||
 	    of_machine_is_compatible("apple,t6040") ||
@@ -1740,6 +1955,9 @@ int board_late_init(void)
 	if (status)
 		log_warning("late_init: Failed to set run time variables\n");
 
+	if (apple_boot_enforced())
+		apple_enforced_late_init();
+
 	return 0;
 }
 
@@ -1761,11 +1979,11 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) {
 		ret = apple_rtkit_helper_fdt_fixup(blob);
 		/*
-		 * A refused J713 handoff must not reach Linux. Elsewhere a failed
-		 * fixup only costs the OS the running session: keep booting.
+		 * A refused retained handoff must not reach Linux. Elsewhere
+		 * a failed fixup only costs the OS the running session: keep
+		 * booting.
 		 */
-		if (ret && (of_machine_is_compatible("apple,j713") ||
-			    of_machine_is_compatible("apple,j614s")))
+		if (ret && ofnode_valid(apple_retained_mtp()))
 			return ret;
 		if (ret)
 			printf("RTKit helper OS handoff fixup failed (%d); continuing\n",
@@ -1788,9 +2006,15 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 	/* The OS finds its firmware on the ESP it was booted from. */
 	if (asahi_esp_moved) {
 		node = fdt_path_offset(blob, "/chosen");
-		if (node >= 0)
-			fdt_setprop_string(blob, node, "asahi,efi-system-partition",
+		if (node >= 0) {
+			fdt_setprop_string(blob, node,
+					   "aurora,efi-system-partition",
 					   asahi_esp_uuid);
+			/* LEGACY-ASAHI(2027-02-28): keep legacy alias */
+			fdt_setprop_string(blob, node,
+					   "asahi,efi-system-partition",
+					   asahi_esp_uuid);
+		}
 	}
 
 	/*

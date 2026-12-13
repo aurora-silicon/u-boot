@@ -1,6 +1,15 @@
 #ifndef _IOMMU_H
 #define _IOMMU_H
 
+#include <linux/types.h>
+
+#define IOMMU_DMA_MAPPING_ERROR	(~(dma_addr_t)0)
+
+static inline bool iommu_dma_mapping_error(dma_addr_t addr)
+{
+	return addr == IOMMU_DMA_MAPPING_ERROR;
+}
+
 struct udevice;
 
 struct iommu_ops {
@@ -19,7 +28,7 @@ struct iommu_ops {
 	 * @dev:	device for which to map DMA memory
 	 * @addr:	CPU address of the memory
 	 * @size:	size of the memory
-	 * @return DMA address for the device
+	 * @return DMA address for the device, or IOMMU_DMA_MAPPING_ERROR on failure
 	 */
 	dma_addr_t (*map)(struct udevice *dev, void *addr, size_t size);
 

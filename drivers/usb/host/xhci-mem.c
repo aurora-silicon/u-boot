@@ -289,10 +289,16 @@ static struct xhci_segment *xhci_segment_alloc(struct xhci_ctrl *ctrl)
 	struct xhci_segment *seg;
 
 	seg = malloc(sizeof(struct xhci_segment));
-	BUG_ON(!seg);
+	if (!seg)
+		return NULL;
 
 	seg->trbs = xhci_malloc(SEGMENT_SIZE);
 	seg->dma = xhci_dma_map(ctrl, seg->trbs, SEGMENT_SIZE);
+	if (iommu_dma_mapping_error(seg->dma)) {
+		free(seg->trbs);
+		free(seg);
+		return NULL;
+	}
 
 	seg->next = NULL;
 
@@ -327,7 +333,10 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, unsigned int num_segs,
 		return ring;
 
 	ring->first_seg = xhci_segment_alloc(ctrl);
-	BUG_ON(!ring->first_seg);
+	if (!ring->first_seg) {
+		free(ring);
+		return NULL;
+	}
 
 	num_segs--;
 
@@ -336,7 +345,18 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, unsigned int num_segs,
 		struct xhci_segment *next;
 
 		next = xhci_segment_alloc(ctrl);
-		BUG_ON(!next);
+		if (!next) {
+			struct xhci_segment *seg = ring->first_seg;
+
+			while (seg) {
+				struct xhci_segment *n = seg->next;
+
+				xhci_segment_free(ctrl, seg);
+				seg = n;
+			}
+			free(ring);
+			return NULL;
+		}
 
 		xhci_link_segments(ctrl, prev, next, link_trbs);
 
@@ -386,6 +406,8 @@ static int xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 
 	val_64 = xhci_dma_map(ctrl, scratchpad->sp_array,
 			      num_sp * sizeof(u64));
+	if (iommu_dma_mapping_error(val_64))
+		goto fail_sp3;
 	ctrl->dcbaa->dev_context_ptrs[0] = cpu_to_le64(val_64);
 
 	xhci_flush_cache((uintptr_t)&ctrl->dcbaa->dev_context_ptrs[0],
@@ -402,12 +424,17 @@ static int xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	ctrl->page_size = 1 << (i + 12);
 	buf = memalign(ctrl->page_size, num_sp * ctrl->page_size);
 	if (!buf)
-		goto fail_sp3;
+		goto fail_sp4;
 	memset(buf, '\0', num_sp * ctrl->page_size);
 	xhci_flush_cache((uintptr_t)buf, num_sp * ctrl->page_size);
 
 	scratchpad->scratchpad = buf;
 	val_64 = xhci_dma_map(ctrl, buf, num_sp * ctrl->page_size);
+	if (iommu_dma_mapping_error(val_64)) {
+		free(buf);
+		scratchpad->scratchpad = NULL;
+		goto fail_sp4;
+	}
 	for (i = 0; i < num_sp; i++) {
 		scratchpad->sp_array[i] = cpu_to_le64(val_64);
 		val_64 += ctrl->page_size;
@@ -417,6 +444,11 @@ static int xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 			 sizeof(u64) * num_sp);
 
 	return 0;
+
+fail_sp4:
+	xhci_dma_unmap(ctrl, le64_to_cpu(ctrl->dcbaa->dev_context_ptrs[0]),
+		       num_sp * sizeof(u64));
+	ctrl->dcbaa->dev_context_ptrs[0] = 0;
 
 fail_sp3:
 	free(scratchpad->sp_array);
@@ -453,6 +485,11 @@ static struct xhci_container_ctx
 
 	ctx->bytes = xhci_malloc(ctx->size);
 	ctx->dma = xhci_dma_map(ctrl, ctx->bytes, ctx->size);
+	if (iommu_dma_mapping_error(ctx->dma)) {
+		free(ctx->bytes);
+		free(ctx);
+		return NULL;
+	}
 
 	return ctx;
 }
@@ -489,6 +526,8 @@ int xhci_alloc_virt_device(struct xhci_ctrl *ctrl, unsigned int slot_id)
 					XHCI_CTX_TYPE_DEVICE);
 	if (!virt_dev->out_ctx) {
 		puts("Failed to allocate out context for virt dev\n");
+		free(virt_dev);
+		ctrl->devs[slot_id] = NULL;
 		return -ENOMEM;
 	}
 
@@ -497,11 +536,22 @@ int xhci_alloc_virt_device(struct xhci_ctrl *ctrl, unsigned int slot_id)
 					XHCI_CTX_TYPE_INPUT);
 	if (!virt_dev->in_ctx) {
 		puts("Failed to allocate in context for virt dev\n");
+		xhci_free_container_ctx(ctrl, virt_dev->out_ctx);
+		free(virt_dev);
+		ctrl->devs[slot_id] = NULL;
 		return -ENOMEM;
 	}
 
 	/* Allocate endpoint 0 ring */
 	virt_dev->eps[0].ring = xhci_ring_alloc(ctrl, 1, true);
+	if (!virt_dev->eps[0].ring) {
+		puts("Failed to allocate ep0 ring for virt dev\n");
+		xhci_free_container_ctx(ctrl, virt_dev->in_ctx);
+		xhci_free_container_ctx(ctrl, virt_dev->out_ctx);
+		free(virt_dev);
+		ctrl->devs[slot_id] = NULL;
+		return -ENOMEM;
+	}
 
 	byte_64 = virt_dev->out_ctx->dma;
 
@@ -541,11 +591,18 @@ int xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 
 	ctrl->dcbaa->dma = xhci_dma_map(ctrl, ctrl->dcbaa,
 				sizeof(struct xhci_device_context_array));
+	if (iommu_dma_mapping_error(ctrl->dcbaa->dma)) {
+		free(ctrl->dcbaa);
+		ctrl->dcbaa = NULL;
+		return -EIO;
+	}
 	/* Set the pointer in DCBAA register */
 	xhci_writeq(&hcor->or_dcbaap, ctrl->dcbaa->dma);
 
 	/* Command ring control pointer register initialization */
 	ctrl->cmd_ring = xhci_ring_alloc(ctrl, 1, true);
+	if (!ctrl->cmd_ring)
+		goto fail_cmd_ring;
 
 	/* Set the address in the Command Ring Control register */
 	trb_64 = ctrl->cmd_ring->first_seg->dma;
@@ -570,10 +627,14 @@ int xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 
 	/* Event ring does not maintain link TRB */
 	ctrl->event_ring = xhci_ring_alloc(ctrl, ERST_NUM_SEGS, false);
+	if (!ctrl->event_ring)
+		goto fail_event_ring;
 	ctrl->erst.entries = xhci_malloc(sizeof(struct xhci_erst_entry) *
 					 ERST_NUM_SEGS);
 	ctrl->erst.erst_dma_addr = xhci_dma_map(ctrl, ctrl->erst.entries,
 			sizeof(struct xhci_erst_entry) * ERST_NUM_SEGS);
+	if (iommu_dma_mapping_error(ctrl->erst.erst_dma_addr))
+		goto fail_erst;
 
 	ctrl->erst.num_entries = ERST_NUM_SEGS;
 
@@ -611,7 +672,8 @@ int xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	xhci_writeq(&ctrl->ir_set->erst_base, val_64);
 
 	/* set up the scratchpad buffer array and scratchpad buffers */
-	xhci_scratchpad_alloc(ctrl);
+	if (xhci_scratchpad_alloc(ctrl) < 0)
+		goto fail_scratchpad;
 
 	/* initializing the virtual devices to NULL */
 	for (i = 0; i < MAX_HC_SLOTS; ++i)
@@ -625,6 +687,25 @@ int xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	xhci_writel(&hcor->or_dnctrl, 0x0);
 
 	return 0;
+
+fail_scratchpad:
+	xhci_dma_unmap(ctrl, ctrl->erst.erst_dma_addr,
+		       sizeof(struct xhci_erst_entry) * ERST_NUM_SEGS);
+fail_erst:
+	free(ctrl->erst.entries);
+	ctrl->erst.entries = NULL;
+	xhci_ring_free(ctrl, ctrl->event_ring);
+	ctrl->event_ring = NULL;
+fail_event_ring:
+	xhci_ring_free(ctrl, ctrl->cmd_ring);
+	ctrl->cmd_ring = NULL;
+fail_cmd_ring:
+	xhci_writeq(&hcor->or_dcbaap, 0);
+	xhci_dma_unmap(ctrl, ctrl->dcbaa->dma,
+		       sizeof(struct xhci_device_context_array));
+	free(ctrl->dcbaa);
+	ctrl->dcbaa = NULL;
+	return -EIO;
 }
 
 /**

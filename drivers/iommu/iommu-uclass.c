@@ -142,6 +142,9 @@ void dev_iommu_dma_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 {
 	const struct iommu_ops *ops;
 
+	if (iommu_dma_mapping_error(addr))
+		return;
+
 	if (dev->iommu) {
 		ops = device_get_ops(dev->iommu);
 		if (ops && ops->unmap)

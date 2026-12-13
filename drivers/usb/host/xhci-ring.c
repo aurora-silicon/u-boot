@@ -703,7 +703,7 @@ int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
 	u64 addr;
 	int ret;
 	u32 trb_fields[4];
-	u64 buf_64 = xhci_dma_map(ctrl, buffer, length);
+	dma_addr_t buf_64;
 	dma_addr_t last_transfer_trb_addr;
 	int available_length;
 
@@ -730,6 +730,10 @@ int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
 	ring = virt_dev->eps[ep_index].ring;
 	if (!ring)
 		return -EINVAL;
+
+	buf_64 = xhci_dma_map(ctrl, buffer, length);
+	if (iommu_dma_mapping_error(buf_64))
+		return -EIO;
 
 	/*
 	 * How much data is (potentially) left before the 64KB boundary?
@@ -762,8 +766,10 @@ int xhci_bulk_tx(struct usb_device *udev, unsigned long pipe,
 	 */
 	ret = prepare_ring(ctrl, ring,
 			   le32_to_cpu(ep_ctx->ep_info) & EP_STATE_MASK);
-	if (ret < 0)
+	if (ret < 0) {
+		xhci_dma_unmap(ctrl, buf_64, length);
 		return ret;
+	}
 
 	/*
 	 * Don't give the first TRB to the hardware (by toggling the cycle bit)
@@ -929,20 +935,27 @@ static int xhci_int_arm(struct usb_device *udev, unsigned long pipe, int length)
 		size_t align = max_t(size_t, XHCI_ALIGNMENT, ARCH_DMA_MINALIGN);
 		size_t alloc_sz = ALIGN(max(length, 64), align);
 		void *new_buf;
+		dma_addr_t dma;
 
 		if (ep->int_buf) {
 			xhci_dma_unmap(ctrl, ep->int_dma, ep->int_buf_size);
 			free(ep->int_buf);
 			ep->int_buf = NULL;
 			ep->int_buf_size = 0;
+			ep->int_dma = 0;
 		}
 		new_buf = memalign(align, alloc_sz);
 		if (!new_buf)
 			return -ENOMEM;
 		memset(new_buf, 0, alloc_sz);
+		dma = xhci_dma_map(ctrl, new_buf, alloc_sz);
+		if (iommu_dma_mapping_error(dma)) {
+			free(new_buf);
+			return -EIO;
+		}
 		ep->int_buf = new_buf;
 		ep->int_buf_size = alloc_sz;
-		ep->int_dma = xhci_dma_map(ctrl, new_buf, alloc_sz);
+		ep->int_dma = dma;
 	}
 
 	xhci_inval_cache((uintptr_t)virt_dev->out_ctx->bytes,
@@ -1054,7 +1067,7 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 	int num_trbs;
 	u32 field;
 	u32 length_field;
-	u64 buf_64 = 0;
+	dma_addr_t buf_64 = IOMMU_DMA_MAPPING_ERROR;
 	struct xhci_generic_trb *start_trb;
 	struct xhci_ctrl *ctrl = xhci_get_ctrl(udev);
 	int slot_id = udev->slot_id;
@@ -1113,6 +1126,12 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 
 	if (ret < 0)
 		return ret;
+
+	if (length > 0) {
+		buf_64 = xhci_dma_map(ctrl, buffer, length);
+		if (iommu_dma_mapping_error(buf_64))
+			return -EIO;
+	}
 
 	/*
 	 * Don't give the first TRB to the hardware (by toggling the cycle bit)
@@ -1176,7 +1195,6 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 	if (length > 0) {
 		if (req->requesttype & USB_DIR_IN)
 			field |= TRB_DIR_IN;
-		buf_64 = xhci_dma_map(ctrl, buffer, length);
 
 		trb_fields[0] = lower_32_bits(buf_64);
 		trb_fields[1] = upper_32_bits(buf_64);
@@ -1227,6 +1245,8 @@ again_ctrl:
 	xhci_acknowledge_event(ctrl);
 	if (udev->status == USB_ST_STALLED) {
 		reset_ep(udev, ep_index);
+		if (!iommu_dma_mapping_error(buf_64))
+			xhci_dma_unmap(ctrl, buf_64, length);
 		return -EPIPE;
 	}
 

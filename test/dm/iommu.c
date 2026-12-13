@@ -30,9 +30,14 @@ static int dm_test_iommu(struct unit_test_state *uts)
 
 	ut_assertok(uclass_find_device(UCLASS_USB, 0, &dev));
 	dva = dev_iommu_dma_map(dev, addr, 256);
+	ut_assert(!iommu_dma_mapping_error(dva));
 	ut_assert(dva >= 0x89abc000 && dva < 0x89ac00000);
 
 	dev_iommu_dma_unmap(dev, dva, 256);
+
+	/* Mapping-error sentinel is recognized and safely ignored by unmap */
+	ut_assert(iommu_dma_mapping_error(IOMMU_DMA_MAPPING_ERROR));
+	dev_iommu_dma_unmap(dev, IOMMU_DMA_MAPPING_ERROR, 256);
 
 	free(addr);
 

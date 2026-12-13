@@ -8,6 +8,7 @@
 #include <dm/device_compat.h>
 #include <iommu.h>
 #include <linux/bitfield.h>
+#include <linux/iopoll.h>
 #include <linux/sizes.h>
 #include <lmb.h>
 #include <memalign.h>
@@ -64,6 +65,9 @@
 
 #define DART_ALL_STREAMS(priv)	((1U << (priv)->nsid) - 1)
 
+/* Match Linux's apple-dart.c TLB flush timeout. */
+#define DART_TLB_FLUSH_TIMEOUT_US	100
+
 #define DART_PAGE_SIZE		SZ_16K
 #define DART_PAGE_MASK		(DART_PAGE_SIZE - 1)
 
@@ -75,6 +79,7 @@
 #define DART_L2_END(addr)	((((addr) & DART_PAGE_MASK) >> 2) << 40)
 
 struct apple_dart_priv {
+	struct udevice *dev;
 	void *base;
 	u64 *l1, *l2;
 	int bypass, shift;
@@ -94,23 +99,31 @@ struct apple_dart_priv {
 	u32 tcr_bypass;
 	int ttbr_base;
 	u32 ttbr_valid;
-	void (*flush_tlb)(struct apple_dart_priv *priv);
+	int (*flush_tlb)(struct apple_dart_priv *priv);
 };
 
-static void apple_dart_t8020_flush_tlb(struct apple_dart_priv *priv)
+static int apple_dart_t8020_flush_tlb(struct apple_dart_priv *priv)
 {
+	u32 val;
+	int ret;
+
 	dsb();
 
 	writel(DART_ALL_STREAMS(priv), priv->base + DART_T8020_TLB_SIDMASK);
 	writel(DART_T8020_TLB_CMD_FLUSH, priv->base + DART_T8020_TLB_CMD);
-	while (readl(priv->base + DART_T8020_TLB_CMD) &
-	       DART_T8020_TLB_CMD_BUSY)
-		continue;
+	ret = readl_poll_timeout(priv->base + DART_T8020_TLB_CMD, val,
+				 !(val & DART_T8020_TLB_CMD_BUSY),
+				 DART_TLB_FLUSH_TIMEOUT_US);
+	if (ret)
+		dev_err(priv->dev, "TLB flush timed out (cmd=%#x)\n", val);
+
+	return ret;
 }
 
-static void apple_dart_t8110_flush_tlb(struct apple_dart_priv *priv)
+static int apple_dart_t8110_flush_tlb(struct apple_dart_priv *priv)
 {
-	int sid;
+	int sid, ret;
+	u32 val;
 
 	dsb();
 
@@ -120,10 +133,18 @@ static void apple_dart_t8110_flush_tlb(struct apple_dart_priv *priv)
 				  DART_T8110_TLB_CMD_OP_FLUSH_SID) |
 		       FIELD_PREP(DART_T8110_TLB_CMD_STREAM, sid),
 		       priv->base + DART_T8110_TLB_CMD);
-		while (readl(priv->base + DART_T8110_TLB_CMD) &
-		       DART_T8110_TLB_CMD_BUSY)
-			continue;
+		ret = readl_poll_timeout(priv->base + DART_T8110_TLB_CMD, val,
+					 !(val & DART_T8110_TLB_CMD_BUSY),
+					 DART_TLB_FLUSH_TIMEOUT_US);
+		if (ret) {
+			dev_err(priv->dev,
+				"TLB flush timed out for stream %d (cmd=%#x)\n",
+				sid, val);
+			return ret;
+		}
 	}
+
+	return 0;
 }
 
 static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
@@ -131,7 +152,7 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	struct apple_dart_priv *priv = dev_get_priv(dev);
 	phys_addr_t paddr, dva;
 	phys_size_t psize, off;
-	int i, idx;
+	int i, idx, ret;
 
 	if (priv->bypass)
 		return (phys_addr_t)addr;
@@ -141,6 +162,11 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	psize = ALIGN(size + off, DART_PAGE_SIZE);
 
 	dva = io_lmb_alloc(&priv->io_lmb, psize, DART_PAGE_SIZE);
+	if (!dva) {
+		dev_err(dev, "DVA allocation failed for %#llx bytes\n",
+			(unsigned long long)psize);
+		return IOMMU_DMA_MAPPING_ERROR;
+	}
 
 	idx = dva / DART_PAGE_SIZE;
 	for (i = 0; i < psize / DART_PAGE_SIZE; i++) {
@@ -150,7 +176,15 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	}
 	flush_dcache_range((unsigned long)&priv->l2[idx],
 			   (unsigned long)&priv->l2[idx + i]);
-	priv->flush_tlb(priv);
+	ret = priv->flush_tlb(priv);
+	if (ret) {
+		for (i = 0; i < psize / DART_PAGE_SIZE; i++)
+			priv->l2[idx + i] = DART_L2_INVAL;
+		flush_dcache_range((unsigned long)&priv->l2[idx],
+				   (unsigned long)&priv->l2[idx + i]);
+		/* Keep DVA reserved so a stale TLB entry cannot be reused. */
+		return IOMMU_DMA_MAPPING_ERROR;
+	}
 
 	return dva + off;
 }
@@ -162,7 +196,7 @@ static void apple_dart_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 	phys_size_t psize;
 	int i, idx;
 
-	if (priv->bypass)
+	if (priv->bypass || iommu_dma_mapping_error(addr))
 		return;
 
 	dva = ALIGN_DOWN(addr, DART_PAGE_SIZE);
@@ -174,7 +208,9 @@ static void apple_dart_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 		priv->l2[idx + i] = DART_L2_INVAL;
 	flush_dcache_range((unsigned long)&priv->l2[idx],
 			   (unsigned long)&priv->l2[idx + i]);
-	priv->flush_tlb(priv);
+	if (priv->flush_tlb(priv))
+		/* Keep DVA reserved if TLB invalidation failed. */
+		return;
 
 	io_lmb_free(&priv->io_lmb, dva, psize);
 }
@@ -193,6 +229,7 @@ static int apple_dart_probe(struct udevice *dev)
 	int ret, sid, i;
 	u32 params2, params4;
 
+	priv->dev = dev;
 	priv->base = dev_read_addr_ptr(dev);
 	if (!priv->base)
 		return -EINVAL;
@@ -257,7 +294,11 @@ static int apple_dart_probe(struct udevice *dev)
 		for (i = 0; i < priv->nttbr; i++)
 			writel(0, priv->base + DART_TTBR(priv, sid, i));
 	}
-	priv->flush_tlb(priv);
+	ret = priv->flush_tlb(priv);
+	if (ret) {
+		io_lmb_teardown(&priv->io_lmb);
+		return ret;
+	}
 
 	params2 = readl(priv->base + DART_PARAMS2);
 	if (params2 & DART_PARAMS2_BYPASS_SUPPORT) {
@@ -297,7 +338,19 @@ static int apple_dart_probe(struct udevice *dev)
 			addr += DART_PAGE_SIZE;
 		}
 	}
-	priv->flush_tlb(priv);
+	ret = priv->flush_tlb(priv);
+	if (ret) {
+		for (sid = 0; sid < priv->nsid; sid++) {
+			for (i = 0; i < priv->nttbr; i++)
+				writel(0, priv->base + DART_TTBR(priv, sid, i));
+		}
+		free(priv->l1);
+		free(priv->l2);
+		priv->l1 = NULL;
+		priv->l2 = NULL;
+		io_lmb_teardown(&priv->io_lmb);
+		return ret;
+	}
 
 	/* Enable all streams. */
 	for (i = 0; i < DIV_ROUND_UP(priv->nsid, 32); i++)
@@ -332,11 +385,11 @@ static int apple_dart_remove(struct udevice *dev)
 		for (i = 0; i < priv->nttbr; i++)
 			writel(0, priv->base + DART_TTBR(priv, sid, i));
 	}
-	priv->flush_tlb(priv);
+	i = priv->flush_tlb(priv);
 
 	io_lmb_teardown(&priv->io_lmb);
 
-	return 0;
+	return i;
 }
 
 int apple_dart_retain_bypass(struct udevice *dev)

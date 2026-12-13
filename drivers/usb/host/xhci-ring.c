@@ -935,20 +935,27 @@ static int xhci_int_arm(struct usb_device *udev, unsigned long pipe, int length)
 		size_t align = max_t(size_t, XHCI_ALIGNMENT, ARCH_DMA_MINALIGN);
 		size_t alloc_sz = ALIGN(max(length, 64), align);
 		void *new_buf;
+		dma_addr_t dma;
 
 		if (ep->int_buf) {
 			xhci_dma_unmap(ctrl, ep->int_dma, ep->int_buf_size);
 			free(ep->int_buf);
 			ep->int_buf = NULL;
 			ep->int_buf_size = 0;
+			ep->int_dma = 0;
 		}
 		new_buf = memalign(align, alloc_sz);
 		if (!new_buf)
 			return -ENOMEM;
 		memset(new_buf, 0, alloc_sz);
+		dma = xhci_dma_map(ctrl, new_buf, alloc_sz);
+		if (iommu_dma_mapping_error(dma)) {
+			free(new_buf);
+			return -EIO;
+		}
 		ep->int_buf = new_buf;
 		ep->int_buf_size = alloc_sz;
-		ep->int_dma = xhci_dma_map(ctrl, new_buf, alloc_sz);
+		ep->int_dma = dma;
 	}
 
 	xhci_inval_cache((uintptr_t)virt_dev->out_ctx->bytes,

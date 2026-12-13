@@ -339,6 +339,43 @@ static int dm_test_video_hidpi_font(struct unit_test_state *uts)
 }
 DM_TEST(dm_test_video_hidpi_font, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 
+/* Reselecting a font must respect the space reserved beside a logo. */
+static int dm_test_video_font_width(struct unit_test_state *uts)
+{
+	struct vidconsole_priv *priv;
+	struct udevice *dev, *con;
+	int width;
+
+	ut_assertok(select_vidconsole(uts, "vidconsole0"));
+	ut_assertok(video_get_nologo(uts, &dev));
+	ut_assertok(uclass_get_device(UCLASS_VIDEO_CONSOLE, 0, &con));
+	priv = dev_get_uclass_priv(con);
+
+	/* As in console_beside_splash(), leave a partial cell at the edge. */
+	width = VID_TO_PIXEL(priv->xsize_frac) - 17;
+	priv->xsize_frac = VID_TO_POS(width);
+	priv->cols = width / priv->x_charsize;
+	ut_assertok(vidconsole_select_font(con, "8x16", 0));
+	ut_asserteq(width / 8, priv->cols);
+	if (IS_ENABLED(CONFIG_VIDEO_FONT_16X32)) {
+		ut_assertok(vidconsole_select_font(con, "16x32", 0));
+		ut_asserteq(width / 16, priv->cols);
+		ut_asserteq(VID_TO_POS(width), priv->xsize_frac);
+
+		/* A failed change must leave the current font usable. */
+		ut_assertok(vidconsole_select_font(con, "8x16", 0));
+		priv->xsize_frac = VID_TO_POS(8);
+		priv->cols = 1;
+		ut_asserteq(-ENOSPC, vidconsole_select_font(con, "16x32", 0));
+		ut_asserteq(8, priv->x_charsize);
+		ut_asserteq(1, priv->cols);
+	}
+
+	return 0;
+}
+
+DM_TEST(dm_test_video_font_width, UTF_SCAN_PDATA | UTF_SCAN_FDT);
+
 /* Test that the text console keeps the default font on other displays */
 static int dm_test_video_lodpi_font(struct unit_test_state *uts)
 {

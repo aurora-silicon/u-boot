@@ -23,6 +23,15 @@ static int console_set_font(struct udevice *dev, struct video_fontdata *fontdata
 	struct console_simple_priv *priv = dev_get_priv(dev);
 	struct vidconsole_priv *vc_priv = dev_get_uclass_priv(dev);
 	struct video_priv *vid_priv = dev_get_uclass_priv(dev->parent);
+	bool sideways = vid_priv->rot % 2;
+	uint width = VID_TO_PIXEL(vc_priv->xsize_frac);
+
+	if (sideways)
+		width = vid_priv->ysize;
+
+	/* The logo may leave less than one cell for the new font. */
+	if (width < fontdata->width)
+		return -ENOSPC;
 
 	debug("console_simple: setting %s font\n", fontdata->name);
 	debug("width: %d\n", fontdata->width);
@@ -32,12 +41,11 @@ static int console_set_font(struct udevice *dev, struct video_fontdata *fontdata
 	priv->fontdata = fontdata;
 	vc_priv->x_charsize = fontdata->width;
 	vc_priv->y_charsize = fontdata->height;
-	if (vid_priv->rot % 2) {
-		vc_priv->cols = vid_priv->ysize / fontdata->width;
+	vc_priv->cols = width / fontdata->width;
+	if (sideways) {
 		vc_priv->rows = vid_priv->xsize / fontdata->height;
-		vc_priv->xsize_frac = VID_TO_POS(vid_priv->ysize);
+		vc_priv->xsize_frac = VID_TO_POS(width);
 	} else {
-		vc_priv->cols = vid_priv->xsize / fontdata->width;
 		vc_priv->rows = vid_priv->ysize / fontdata->height;
 	}
 
@@ -249,16 +257,14 @@ int console_simple_select_font(struct udevice *dev, const char *name, uint size)
 
 	if (!name) {
 		if (fonts->name)
-			console_set_font(dev, fonts);
+			return console_set_font(dev, fonts);
 		return 0;
 	}
 
 	for (font = fonts; font->name; font++) {
-		if (!strcmp(name, font->name)) {
-			console_set_font(dev, font);
-			return 0;
-		}
-	};
+		if (!strcmp(name, font->name))
+			return console_set_font(dev, font);
+	}
 	printf("no such font: %s, make sure it's name has <width>x<height> format\n", name);
 	return -ENOENT;
 }

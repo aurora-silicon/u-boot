@@ -812,7 +812,6 @@ again:
 	if (!event) {
 		debug("XHCI bulk transfer timed out, aborting...\n");
 		abort_td(udev, ep_index);
-		xhci_dma_unmap(ctrl, buf_64, length);
 		udev->status = USB_ST_NAK_REC;  /* closest thing to a timeout */
 		udev->act_len = 0;
 		return -ETIMEDOUT;
@@ -1039,7 +1038,6 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 	if (length > 0) {
 		xhci_inval_cache((uintptr_t)buffer, length);
 		xhci_dma_unmap(ctrl, buf_64, length);
-		buf_64 = IOMMU_DMA_MAPPING_ERROR;
 	}
 
 	if (GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len))
@@ -1058,8 +1056,6 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 abort:
 	debug("XHCI control transfer timed out, aborting...\n");
 	abort_td(udev, ep_index);
-	if (!iommu_dma_mapping_error(buf_64))
-		xhci_dma_unmap(ctrl, buf_64, length);
 	udev->status = USB_ST_NAK_REC;
 	udev->act_len = 0;
 	return -ETIMEDOUT;

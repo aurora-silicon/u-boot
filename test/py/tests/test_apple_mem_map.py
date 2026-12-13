@@ -8,10 +8,11 @@ def test_apple_dram_maps(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     source = (repo / 'arch/arm/mach-apple/board.c').read_text()
     start = source.index('static const struct mm_region t8103_io_map')
-    end = source.index('struct mm_region *mem_map = apple_mem_map;\n')
-    maps = source[start:end + len('struct mm_region *mem_map = apple_mem_map;\n')]
+    end = source.index('struct mm_region *mem_map __section(".data") = apple_mem_map;\n')
+    maps = source[start:end + len('struct mm_region *mem_map __section(".data") = apple_mem_map;\n')]
+    maps = maps.replace(' __section(".data")', '')
     start = source.index('#define APPLE_IO_MAP(map)')
-    build = source[start:source.index('void enable_caches(void)', start)]
+    build = source[start:source.index('static u8 apple_early_tlb', start)]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>

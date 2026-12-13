@@ -904,12 +904,14 @@ static const struct mm_region t8152_io_map[] = {
 /*
  * The MMU map: the SoC's I/O regions from the table above, then every DRAM
  * bank the boot loader describes, then the framebuffer, then a terminator.
+ * mem_map is in .data because arch_cpu_init() sets it before relocation,
+ * when .bss is not usable.
  */
 #define APPLE_MAX_IO_REGIONS	24
 static struct mm_region apple_mem_map[APPLE_MAX_IO_REGIONS +
 				       CONFIG_NR_DRAM_BANKS + 2];
 
-struct mm_region *mem_map = apple_mem_map;
+struct mm_region *mem_map __section(".data") = apple_mem_map;
 
 int board_init(void)
 {
@@ -995,6 +997,8 @@ static bool apple_dram_is_path(const void *fdt, int node)
 	       (!name[6] || name[6] == '@');
 }
 
+static void apple_early_map_dram(void);
+
 int dram_init(void)
 {
 	const void *fdt = gd->fdt_blob;
@@ -1039,6 +1043,7 @@ int dram_init(void)
 	}
 	gd->ram_base = (unsigned long)start;
 	gd->ram_size = size;
+	apple_early_map_dram();
 
 	return 0;
 }
@@ -1075,30 +1080,13 @@ int board_fdt_blob_setup(void **fdtp)
 #define APPLE_IO_MAP(map)						\
 	do {								\
 		BUILD_BUG_ON(ARRAY_SIZE(map) > APPLE_MAX_IO_REGIONS);	\
-		io = map;						\
-		nio = ARRAY_SIZE(map);					\
+		*nio = ARRAY_SIZE(map);					\
+		return map;						\
 	} while (0)
 
-static void apple_map_region(int slot, phys_addr_t base, phys_size_t size,
-			     u64 attrs)
+/* The I/O region table of the SoC, or NULL */
+static const struct mm_region *apple_soc_io_map(int *nio)
 {
-	/* Align the mapping to page boundaries. */
-	size += base - ALIGN_DOWN(base, SZ_4K);
-	base = ALIGN_DOWN(base, SZ_4K);
-	mem_map[slot].virt = base;
-	mem_map[slot].phys = base;
-	mem_map[slot].size = ALIGN(size, SZ_4K);
-	mem_map[slot].attrs = attrs;
-}
-
-void build_mem_map(void)
-{
-	const struct mm_region *io;
-	ofnode node;
-	fdt_addr_t base;
-	fdt_size_t size;
-	int nio, slot, bank;
-
 	if (of_machine_is_compatible("apple,t8103") ||
 	    of_machine_is_compatible("apple,t8112"))
 		APPLE_IO_MAP(t8103_io_map);
@@ -1130,9 +1118,36 @@ void build_mem_map(void)
 		APPLE_IO_MAP(t8142_io_map);
 	else if (of_machine_is_compatible("apple,t8152"))
 		APPLE_IO_MAP(t8152_io_map);
-	else
+
+	*nio = 0;
+	return NULL;
+}
+
+static void apple_map_region(int slot, phys_addr_t base, phys_size_t size,
+			     u64 attrs)
+{
+	/* Align the mapping to page boundaries. */
+	size += base - ALIGN_DOWN(base, SZ_4K);
+	base = ALIGN_DOWN(base, SZ_4K);
+	mem_map[slot].virt = base;
+	mem_map[slot].phys = base;
+	mem_map[slot].size = ALIGN(size, SZ_4K);
+	mem_map[slot].attrs = attrs;
+}
+
+void build_mem_map(void)
+{
+	const struct mm_region *io;
+	ofnode node;
+	fdt_addr_t base;
+	fdt_size_t size;
+	int nio, slot, bank;
+
+	io = apple_soc_io_map(&nio);
+	if (!io)
 		panic("Unsupported SoC\n");
 
+	mem_map = apple_mem_map;
 	memset(apple_mem_map, 0, sizeof(apple_mem_map));
 	memcpy(apple_mem_map, io, nio * sizeof(*io));
 	slot = nio;
@@ -1164,8 +1179,152 @@ void build_mem_map(void)
 			 PTE_BLOCK_PXN | PTE_BLOCK_UXN);
 }
 
+/*
+ * The boot loader hands over with the MMU off, and U-Boot used to turn it on
+ * in initr_caches(), after relocation. Until then every data access goes to
+ * DRAM uncached, and board_init_f() is mostly device tree walks (the driver
+ * model scan, dram_init(), the console lookup): several million accesses,
+ * 2.4 to 2.9 s on a T6000, 1 to 2 s on a T8140 or T6040, 0.4 s on a T8112.
+ *
+ * So turn the MMU and the data cache on in arch_cpu_init(), before those, as
+ * i.MX8M does. Finding the DRAM ranges takes a walk of the whole tree, so
+ * the first tables map only the SoC's I/O and what U-Boot already uses: its
+ * image with the early stack, gd and malloc() area above it, and the device
+ * tree. dram_init() then maps the first DRAM range, which the relocation
+ * destination is in, and enable_caches() the full map after relocation.
+ *
+ * The tables are in .data because .bss is not usable before relocation, and
+ * as large as get_page_table_size() gives the final ones.
+ */
+static u8 apple_early_tlb[SZ_256K] __section(".data") __aligned(SZ_4K);
+static struct mm_region apple_early_map[32] __section(".data");
+
+/*
+ * The I/O regions of the SoC map, followed by @n normal memory ranges.
+ * Returns false if they do not fit.
+ */
+static bool apple_early_mem_map(const struct mm_region *io, int nio,
+				const ulong (*ram)[2], int n)
+{
+	int i, j = 0;
+
+	if (!io)
+		return false;
+
+	for (i = 0; i < nio; i++) {
+		if (!io[i].size)
+			continue;
+		if (j == ARRAY_SIZE(apple_early_map) - 1)
+			return false;
+		apple_early_map[j++] = io[i];
+	}
+
+	for (i = 0; i < n; i++) {
+		if (j == ARRAY_SIZE(apple_early_map) - 1)
+			return false;
+		apple_early_map[j].virt = ALIGN_DOWN(ram[i][0], SZ_4K);
+		apple_early_map[j].phys = apple_early_map[j].virt;
+		apple_early_map[j].size = ALIGN(ram[i][0] + ram[i][1], SZ_4K) -
+					  apple_early_map[j].virt;
+		apple_early_map[j].attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
+					   PTE_BLOCK_INNER_SHARE;
+		j++;
+	}
+	memset(&apple_early_map[j], 0, sizeof(apple_early_map[j]));
+
+	return true;
+}
+
+/* Rebuild the early tables from apple_early_map with the caches off */
+static void apple_early_remap(void)
+{
+	if (dcache_status())
+		dcache_disable();
+	mem_map = apple_early_map;
+	gd->arch.tlb_addr = (ulong)apple_early_tlb;
+	gd->arch.tlb_size = sizeof(apple_early_tlb);
+	gd->arch.tlb_fillptr = 0;
+	dcache_enable();
+}
+
+/* The end of what U-Boot uses above its image: gd and the malloc() area */
+static ulong apple_early_top(void)
+{
+	ulong top = (ulong)gd + sizeof(*gd);
+
+#if CONFIG_IS_ENABLED(SYS_MALLOC_F)
+	top = max(top, gd->malloc_base + gd->malloc_limit);
+#endif
+
+	return top;
+}
+
+int arch_cpu_init(void)
+{
+	ulong image = (ulong)__image_copy_start;
+	ulong top = apple_early_top();
+	ulong ram[2][2];
+	const struct mm_region *io;
+	int nio;
+
+	if (CONFIG_IS_ENABLED(SYS_DCACHE_OFF) || dcache_status())
+		return 0;
+
+	io = apple_soc_io_map(&nio);
+	if (!io)
+		return 0;
+
+	/* The early stack is between the image and gd */
+	if (top <= image)
+		return 0;
+	ram[0][0] = image;
+	ram[0][1] = top - image;
+	ram[1][0] = (ulong)gd->fdt_blob;
+	ram[1][1] = fdt_totalsize(gd->fdt_blob);
+	if (!apple_early_mem_map(io, nio, ram, 2))
+		return 0;
+
+	apple_early_remap();
+
+	return 0;
+}
+
+/*
+ * Called at the end of dram_init(): map the first DRAM range, which
+ * board_init_f() reserves and relocates into, or turn the caches off again
+ * if U-Boot or its device tree is not in it.
+ */
+static void apple_early_map_dram(void)
+{
+	ulong image = (ulong)__image_copy_start;
+	ulong top = apple_early_top();
+	ulong fdt = (ulong)gd->fdt_blob;
+	ulong ram[1][2] = { { gd->ram_base, gd->ram_size } };
+	phys_addr_t end = gd->ram_base + gd->ram_size;
+	const struct mm_region *io;
+	int nio;
+
+	if (mem_map != apple_early_map || !dcache_status())
+		return;
+
+	io = apple_soc_io_map(&nio);
+	if (image < gd->ram_base || top > end || fdt < gd->ram_base ||
+	    fdt + fdt_totalsize(gd->fdt_blob) > end ||
+	    !apple_early_mem_map(io, nio, ram, 1)) {
+		dcache_disable();
+		return;
+	}
+
+	apple_early_remap();
+}
+
 void enable_caches(void)
 {
+	if (dcache_status())
+		dcache_disable();
+
+	/* The DRAM fallback may have disabled the cache with early tables set. */
+	gd->arch.tlb_fillptr = 0;
 	build_mem_map();
 
 	icache_enable();

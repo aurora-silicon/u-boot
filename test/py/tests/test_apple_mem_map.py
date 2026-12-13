@@ -8,8 +8,8 @@ def test_apple_dram_maps(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     source = (repo / 'arch/arm/mach-apple/board.c').read_text()
     maps = source[source.index('static struct mm_region t8103_mem_map'):source.index('struct mm_region *mem_map')]
-    start = source.index('void build_mem_map(void)')
-    build = source[start:source.index('void enable_caches(void)', start)]
+    start = source.index('static struct mm_region *apple_soc_mem_map(void)')
+    build = source[start:source.index('static u8 apple_early_tlb', start)]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -61,7 +61,8 @@ static void check_banks(const char *name, unsigned banks, bool framebuffer)
     }
     build_mem_map();
     unsigned slot = !strcmp(soc, "apple,t8132") ? 8 : 1;
-    assert(mem_map == (!strcmp(soc, "apple,t8132") ? t8132_mem_map : t8140_mem_map));
+    assert(mem_map == (!strcmp(soc, "apple,t8132") ? t8132_mem_map :
+                       !strcmp(soc, "apple,t8152") ? t8152_mem_map : t8140_mem_map));
     for (unsigned i = 0; i < banks; i++) {
         assert(mem_map[slot + i].phys == ALIGN_DOWN(board.bi_dram[i].start, SZ_4K));
         assert(mem_map[slot + i].virt == mem_map[slot + i].phys);
@@ -94,6 +95,20 @@ static void check_banks(const char *name, unsigned banks, bool framebuffer)
             assert(covered);
         }
     }
+    if (!strcmp(soc, "apple,t8152")) {
+        /* DockChannel, WDT, ANS mailbox, SART, NVMe and ANS ASC must be mapped. */
+        const u64 windows[][2] = {{0x308128000ULL, 0x8000ULL},
+                                  {0x3082b0000ULL, 0x1000ULL},
+                                  {0x316010300ULL, 0x80ULL},
+                                  {0x321600000ULL, 0x4000ULL},
+                                  {0x325c50000ULL, 0xc000ULL},
+                                  {0x325cc0000ULL, 0x60000ULL}};
+        for (unsigned w = 0; w < sizeof(windows) / sizeof(windows[0]); w++) {
+            assert(mem_map[0].phys <= windows[w][0] &&
+                   mem_map[0].phys + mem_map[0].size >= windows[w][0] + windows[w][1] &&
+                   (mem_map[0].attrs & 7) == MT_DEVICE_NGNRNE);
+        }
+    }
 }
 int main(int argc, char **argv)
 {
@@ -106,7 +121,7 @@ int main(int argc, char **argv)
     c.write_text(harness)
     binary = tmp_path / 'apple-map'
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', str(c), '-o', str(binary)], check=True)
-    for soc in ('apple,t8132', 'apple,t8140'):
+    for soc in ('apple,t8132', 'apple,t8140', 'apple,t8152'):
         for banks in (1, 2, 16):
             for fb in (0, 1):
                 subprocess.run([str(binary), soc, str(banks), str(fb)], check=True)

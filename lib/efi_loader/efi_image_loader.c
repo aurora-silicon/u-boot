@@ -656,6 +656,7 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 	size_t wincerts_len;
 	struct pkcs7_message *msg = NULL;
 	struct efi_signature_store *db = NULL, *dbx = NULL;
+	struct efi_sig_data *match = NULL, *authority = NULL;
 	void *new_efi = NULL;
 	u8 *auth, *wincerts_end;
 	u64 new_efi_size = efi_size;
@@ -793,7 +794,8 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 		}
 
 		/* try white-list */
-		if (!efi_signature_verify(regs, msg, db, dbx)) {
+		match = NULL;
+		if (!efi_signature_verify_auth(regs, msg, db, dbx, &match)) {
 			log_debug("Signature was not verified by \"db\"\n");
 			continue;
 		}
@@ -803,6 +805,9 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 		 * a messaged digest embedded in pkcs7's contentInfo
 		 */
 		if (efi_image_verify_digest(regs, msg)) {
+			/* the first db entry that authorised the image */
+			if (!ret)
+				authority = match;
 			ret = true;
 			continue;
 		}
@@ -811,8 +816,22 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 	}
 
 	/* last resort try the image sha256 hash in db */
-	if (!ret && efi_signature_lookup_digest(regs, db, false))
+	if (!ret && efi_signature_lookup_digest_auth(regs, db, false, &match)) {
+		authority = match;
 		ret = true;
+	}
+
+	/*
+	 * TCG PC Client PFP: record which db entry authorised this image
+	 * (EV_EFI_VARIABLE_AUTHORITY in PCR 7), before db is freed.
+	 */
+	if (ret && authority && efi_secure_boot_enabled() &&
+	    IS_ENABLED(CONFIG_EFI_TCG2_PROTOCOL) &&
+	    tcg2_measure_image_authority(&authority->owner, authority->data,
+					 authority->size) != EFI_SUCCESS) {
+		log_err("Measuring the image authority failed\n");
+		ret = false;
+	}
 
 out:
 	efi_sigstore_free(db);
@@ -945,8 +964,11 @@ struct linux_zboot_header {
  * memory map, which is outside the CTXR window, and then starts it in place.
  * When a window is in use, decompress the kernel here instead, so that the
  * arm64 Image it holds is loaded like any other Image: in the window, run in
- * place by the EFI stub. The zboot image has already been authenticated by the
- * caller, and the kernel is its payload.
+ * place by the EFI stub. The kernel is the zboot image's payload.
+ *
+ * Only an authenticated image is decompressed: one that failed Secure Boot is
+ * refused when it is started, so its header and compressed stream are never
+ * parsed. It is loaded as it is, like an image with no window.
  *
  * Only gzip and zstd, the methods of an arm64 zboot image that U-Boot has
  * decompressors for, are handled. For any other method, or an image
@@ -955,11 +977,13 @@ struct linux_zboot_header {
  *
  * @efi:		the PE file
  * @efi_size:		size of @efi in bytes
+ * @authenticated:	the image passed Secure Boot (or audit mode lets it run)
  * @image:		set to the decompressed kernel, to be freed with
  *			efi_free_pages(), or NULL
  * @image_size:		set to the size of *@image in bytes
  */
-static void efi_unpack_zboot_for_ctxr(void *efi, size_t efi_size, void **image,
+static void efi_unpack_zboot_for_ctxr(void *efi, size_t efi_size,
+				      bool authenticated, void **image,
 				      size_t *image_size)
 {
 	const struct linux_zboot_header *zh = efi;
@@ -972,7 +996,7 @@ static void efi_unpack_zboot_for_ctxr(void *efi, size_t efi_size, void **image,
 	*image = NULL;
 	*image_size = 0;
 
-	if (efi_size < sizeof(struct linux_efi_header) ||
+	if (!authenticated || efi_size < sizeof(struct linux_efi_header) ||
 	    !efi_linux_is_zboot(efi) || !ctxr_exec_window_get(&win))
 		return;
 
@@ -1202,7 +1226,7 @@ efi_status_t efi_alloc_kernel_in_ctxr_window(efi_handle_t caller, int type,
  * decompress can't be placed like this: its decompressor picks the kernel's
  * address from all of the memory map and does not look at the protocol. That,
  * or a window with no room, only gets a warning: the kernel boots on the boot
- * CPU alone.
+ * CPU alone. An image that failed Secure Boot is left alone: it never runs.
  *
  * @handle:		loaded image handle
  * @efi:		the PE file, already checked to hold an MS-DOS header
@@ -1225,7 +1249,9 @@ static efi_status_t efi_place_linux_in_ctxr_window(struct efi_loaded_image_obj *
 
 	*reloc = NULL;
 
-	if (!ctxr_exec_window_get(&win))
+	/* It is refused when it is started: leave it out of the window */
+	if (handle->auth_status != EFI_IMAGE_AUTH_PASSED ||
+	    !ctxr_exec_window_get(&win))
 		return EFI_SUCCESS;
 
 	if (efi_linux_is_zboot(hdr)) {
@@ -1340,7 +1366,9 @@ efi_status_t efi_load_pe(struct efi_loaded_image_obj *handle,
 		handle->auth_status = EFI_IMAGE_AUTH_PASSED;
 	}
 
-	efi_unpack_zboot_for_ctxr(efi, efi_size, &unpacked, &unpacked_size);
+	efi_unpack_zboot_for_ctxr(efi, efi_size,
+				  handle->auth_status == EFI_IMAGE_AUTH_PASSED,
+				  &unpacked, &unpacked_size);
 	if (unpacked) {
 		efi = unpacked;
 		efi_size = unpacked_size;

@@ -884,12 +884,18 @@ static const struct mm_region t8142_io_map[] = {
 	}
 };
 
-/* T8152: only DockChannel is qualified for initial RAM boot. */
+/*
+ * Apple M6 (T8152): every register block in the J873 devicetree below DRAM
+ * lies in 0x2_0000_0000 to 0x6_0000_0000 (DockChannel, WDT, SMC, ANS
+ * mailbox/SART/NVMe, UART, USB).  The RAM banks and framebuffer are filled
+ * in from the aura-prepared FDT by build_mem_map().
+ */
 static const struct mm_region t8152_io_map[] = {
 	{
-		.virt = 0x308000000,
-		.phys = 0x308000000,
-		.size = SZ_2M,
+		/* I/O */
+		.virt = 0x200000000,
+		.phys = 0x200000000,
+		.size = 16UL * SZ_1G,
 		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
 			 PTE_BLOCK_NON_SHARE | PTE_BLOCK_PXN | PTE_BLOCK_UXN
 	}
@@ -1122,8 +1128,7 @@ void build_mem_map(void)
 		APPLE_IO_MAP(t6040_io_map);
 	else if (of_machine_is_compatible("apple,t8142"))
 		APPLE_IO_MAP(t8142_io_map);
-	else if (of_machine_is_compatible("apple,t8152") &&
-		 of_machine_is_compatible("apple,j873g"))
+	else if (of_machine_is_compatible("apple,t8152"))
 		APPLE_IO_MAP(t8152_io_map);
 	else
 		panic("Unsupported SoC\n");
@@ -1330,10 +1335,6 @@ static char *asahi_esp_devpart(void)
 	struct udevice *dev;
 
 	if (devpart[0])
-		return devpart;
-
-	/* Initial T8152 boot is RAM-only; do not probe its unported ANS. */
-	if (of_machine_is_compatible("apple,t8152"))
 		return devpart;
 
 	aurora_chosen_esp_uuids(&aurora_uuid, &legacy_uuid);
@@ -1787,10 +1788,11 @@ int board_late_init(void)
 			printf("MTP: input unavailable (%d); continuing boot\n", ret);
 	} else if (of_machine_is_compatible("apple,t6040") ||
 		   of_machine_is_compatible("apple,t6041") ||
-		   of_machine_is_compatible("apple,t6050")) {
+		   of_machine_is_compatible("apple,t6050") ||
+		   of_machine_is_compatible("apple,t8152")) {
 		/*
-		 * No retained handoff: a T6040/T6041 without an enabled MTP
-		 * (the desktops), and the T6050, whose MTP stays with Linux.
+		 * No retained handoff: desktops without an enabled MTP, and
+		 * T6050/T8152 whose MTP stays with Linux.
 		 */
 		start_keyboard = false;
 	}
@@ -1801,7 +1803,8 @@ int board_late_init(void)
 	    of_machine_is_compatible("apple,t8132") ||
 	    of_machine_is_compatible("apple,t6040") ||
 	    of_machine_is_compatible("apple,t6041") ||
-	    of_machine_is_compatible("apple,t6050"))
+	    of_machine_is_compatible("apple,t6050") ||
+	    of_machine_is_compatible("apple,t8152"))
 		apple_efi_late_init(start_keyboard);
 	else
 		apple_typec_late_init();

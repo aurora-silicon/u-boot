@@ -105,6 +105,20 @@ static void check_banks(const char *name, unsigned banks, bool framebuffer)
             assert(covered);
         }
     }
+    if (!strcmp(soc, "apple,t8152")) {
+        /* DockChannel, WDT, ANS mailbox, SART, NVMe and ANS ASC must be mapped. */
+        const u64 windows[][2] = {{0x308128000ULL, 0x8000ULL},
+                                  {0x3082b0000ULL, 0x1000ULL},
+                                  {0x316010300ULL, 0x80ULL},
+                                  {0x321600000ULL, 0x4000ULL},
+                                  {0x325c50000ULL, 0xc000ULL},
+                                  {0x325cc0000ULL, 0x60000ULL}};
+        for (unsigned w = 0; w < sizeof(windows) / sizeof(windows[0]); w++) {
+            assert(mem_map[0].phys <= windows[w][0] &&
+                   mem_map[0].phys + mem_map[0].size >= windows[w][0] + windows[w][1] &&
+                   (mem_map[0].attrs & 7) == MT_DEVICE_NGNRNE);
+        }
+    }
 }
 int main(int argc, char **argv)
 {

@@ -39,7 +39,7 @@
 #define APPLE_SART3_SIZE_SHIFT 12
 #define APPLE_SART3_SIZE_MAX   GENMASK(29, 0)
 
-/* SARTv4 registers (T6050) */
+/* SARTv4 registers (T6050, T8152) */
 #define APPLE_SART4_CONFIG(idx) (0x00 + 4 * (idx))
 
 #define APPLE_SART4_PADDR(idx)  (0x60 + 4 * (idx))
@@ -169,7 +169,8 @@ struct apple_sart *sart_init(ofnode node)
 	if (base == FDT_ADDR_T_NONE)
 		return NULL;
 
-	if (ofnode_device_is_compatible(node, "apple,t6050-sart")) {
+	if (ofnode_device_is_compatible(node, "apple,t6050-sart") ||
+	    ofnode_device_is_compatible(node, "apple,t8152-sart")) {
 		sart_version = 4;
 	} else if (ofnode_device_is_compatible(node, "apple,t8103-sart")) {
 		sart_version = 2;

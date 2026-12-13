@@ -40,6 +40,12 @@
 #define  ANS_LINEAR_SQ_CTRL_EN	(1 << 0)
 #define ANS_ASQ_DB		0x2490c
 #define ANS_IOSQ_DB		0x24910
+/*
+ * T8152 secure register layout: AQA/ASQ/ACQ and the I/O queue registers
+ * move up by 0x4000, and LINEAR_SQ_CTRL moves into the NVMMU block.
+ */
+#define ANS_SECURE_QREG_SHIFT		0x4000
+#define ANS_SECURE_LINEAR_SQ_CTRL	0x2813c
 #define ANS_NVMMU_NUM		0x28100
 #define ANS_NVMMU_BASE_ASQ	0x28108
 #define ANS_NVMMU_BASE_IOSQ	0x28110
@@ -114,6 +120,20 @@ struct apple_nvme_hw {
 	 * AQA written in that order after the NVMMU TCB bases.
 	 */
 	bool keep_cc_fields;
+	/*
+	 * T8152: NVMMU shares the "nvme" register window (no separate "nvmmu"
+	 * reg entry in the DT), AQA/ASQ/ACQ and the I/O queue registers shift
+	 * by ANS_SECURE_QREG_SHIFT, and LINEAR_SQ_CTRL sits at
+	 * ANS_SECURE_LINEAR_SQ_CTRL.
+	 */
+	bool shared_nvmmu;
+	bool secure_reg_layout;
+	/*
+	 * T8152: on remove, disable the controller and quiesce RTKit (leaving
+	 * the ASC CPU running) when U-Boot woke the session, so Linux wakes
+	 * ANS with its own RTKit session just as when booted directly from aura.
+	 */
+	bool quiesce_on_remove;
 	/* Highest namespace ID to expose, 0 for all */
 	u32 max_ns_id;
 };
@@ -165,6 +185,21 @@ static const struct apple_nvme_hw apple_nvme_t6050_hw = {
 	.max_ns_id = 1,
 };
 
+/*
+ * T8152 (M6): post-M4 queue setup in a single "nvme" register window with
+ * the secure register layout (queue registers shifted by 0x4000,
+ * LINEAR_SQ_CTRL at 0x2813c).  Aura quiesces RTKit before handing off;
+ * U-Boot wakes ANS and quiesces it again on remove.
+ */
+static const struct apple_nvme_hw apple_nvme_t8152_hw = {
+	.post_m4 = true,
+	.shared_nvmmu = true,
+	.secure_reg_layout = true,
+	.wake_disabled = true,
+	.quiesce_on_remove = true,
+	.max_ns_id = 1,
+};
+
 struct apple_nvme_priv {
 	struct nvme_dev ndev;
 	const struct apple_nvme_hw *hw;
@@ -185,6 +220,19 @@ struct apple_nvme_priv {
 static void __iomem *apple_nvme_lsq(struct apple_nvme_priv *priv)
 {
 	return priv->hw->lsq_in_nvmmu ? priv->nvmmu : priv->base;
+}
+
+static u32 apple_nvme_qreg(const struct apple_nvme_priv *priv, u32 reg)
+{
+	return priv->hw->secure_reg_layout ? reg + ANS_SECURE_QREG_SHIFT : reg;
+}
+
+static void __iomem *apple_nvme_lsq_ctrl(struct apple_nvme_priv *priv)
+{
+	if (priv->hw->secure_reg_layout)
+		return priv->base + ANS_SECURE_LINEAR_SQ_CTRL;
+
+	return apple_nvme_lsq(priv) + ANS_LINEAR_SQ_CTRL;
 }
 
 /* A queue's TCB array, allocated once; NVMMU wants it 16 KiB aligned. */
@@ -431,8 +479,10 @@ static int apple_nvme_queue_created(struct nvme_queue *nvmeq)
 	 * dedicated registers, after the queues have been created.  Without
 	 * them it crashes on the first I/O command.
 	 */
-	nvme_writeq((ulong)nvmeq->cqes, priv->base + ANS_IOCQ_BASE);
-	nvme_writeq((ulong)nvmeq->sq_cmds, priv->base + ANS_IOSQ_BASE);
+	nvme_writeq((ulong)nvmeq->cqes,
+		    priv->base + apple_nvme_qreg(priv, ANS_IOCQ_BASE));
+	nvme_writeq((ulong)nvmeq->sq_cmds,
+		    priv->base + apple_nvme_qreg(priv, ANS_IOSQ_BASE));
 
 	return 0;
 }
@@ -531,8 +581,8 @@ static int apple_nvme_disable_post_m4(struct apple_nvme_priv *priv)
 {
 	u32 csts;
 
-	nvme_writeq(0, priv->base + ANS_IOSQ_BASE);
-	nvme_writeq(0, priv->base + ANS_IOCQ_BASE);
+	nvme_writeq(0, priv->base + apple_nvme_qreg(priv, ANS_IOSQ_BASE));
+	nvme_writeq(0, priv->base + apple_nvme_qreg(priv, ANS_IOCQ_BASE));
 	writel(readl(&priv->ndev.bar->cc) & ~NVME_CC_ENABLE,
 	       &priv->ndev.bar->cc);
 	if (apple_nvme_wait_disabled(priv, &csts)) {
@@ -550,12 +600,11 @@ static int apple_nvme_setup_post_m4(struct apple_nvme_priv *priv)
 	struct udevice *dev = priv->ndev.udev;
 	u32 ioqa;
 
-	if (priv->hw->keep_cc_fields)
-		setbits_le32(priv->base + ANS_LINEAR_SQ_CTRL, ANS_LINEAR_SQ_CTRL_EN);
+	if (priv->hw->keep_cc_fields || priv->hw->secure_reg_layout)
+		setbits_le32(apple_nvme_lsq_ctrl(priv), ANS_LINEAR_SQ_CTRL_EN);
 	else if (!priv->hw->lsq_in_nvmmu)
-		writel(ANS_LINEAR_SQ_CTRL_EN, priv->base + ANS_LINEAR_SQ_CTRL);
-	if (!(readl(apple_nvme_lsq(priv) + ANS_LINEAR_SQ_CTRL) &
-	      ANS_LINEAR_SQ_CTRL_EN)) {
+		writel(ANS_LINEAR_SQ_CTRL_EN, apple_nvme_lsq_ctrl(priv));
+	if (!(readl(apple_nvme_lsq_ctrl(priv)) & ANS_LINEAR_SQ_CTRL_EN)) {
 		dev_err(dev, "failed to enable linear submission queues\n");
 		return -EIO;
 	}
@@ -566,8 +615,8 @@ static int apple_nvme_setup_post_m4(struct apple_nvme_priv *priv)
 	 * the firmware reject the CQ head once the queue wraps.
 	 */
 	ioqa = (ANS_MAX_QUEUE_DEPTH - 1) | ((ANS_MAX_QUEUE_DEPTH - 1) << 16);
-	writel(ioqa, priv->base + ANS_MAX_PEND_CMDS_CTRL);
-	if (readl(priv->base + ANS_MAX_PEND_CMDS_CTRL) != ioqa) {
+	writel(ioqa, priv->base + apple_nvme_qreg(priv, ANS_MAX_PEND_CMDS_CTRL));
+	if (readl(priv->base + apple_nvme_qreg(priv, ANS_MAX_PEND_CMDS_CTRL)) != ioqa) {
 		dev_err(dev, "failed to program the I/O queue aperture\n");
 		return -EIO;
 	}
@@ -646,8 +695,13 @@ static bool apple_nvme_needs_handshake(struct apple_nvme_priv *priv)
 	if (!priv->hw->wake_disabled ||
 	    (readl(&priv->ndev.bar->cc) & NVME_CC_ENABLE))
 		return false;
-	/* T6050: an aura stage 2 that received stage 1's live session says so in /chosen. */
-	if (priv->hw->keep_cc_fields) {
+	/*
+	 * T6050 / T8152: an aura stage 2 that received a live session says so
+	 * in /chosen.  On T8152 aura quiesces RTKit between stages, leaving
+	 * the queue registers non-zero from stage 1, so always run the RTKit
+	 * handshake when CC.EN is clear unless adoption was explicitly marked.
+	 */
+	if (priv->hw->keep_cc_fields || priv->hw->secure_reg_layout) {
 		ofnode chosen = ofnode_path("/chosen");
 
 		/* LEGACY-ASAHI(2027-02-28): accept asahi,nvme-adopt fallback */
@@ -656,7 +710,7 @@ static bool apple_nvme_needs_handshake(struct apple_nvme_priv *priv)
 	}
 
 	return !nvme_readq(priv->nvmmu + ANS_NVMMU_BASE_ASQ) &&
-	       !readl(priv->base + ANS_MAX_PEND_CMDS_CTRL);
+	       !readl(priv->base + apple_nvme_qreg(priv, ANS_MAX_PEND_CMDS_CTRL));
 }
 
 /*
@@ -679,8 +733,8 @@ static int apple_nvme_wake(struct udevice *dev)
 	u32 phandle, stat;
 	int ret;
 
-	/* T6050: start the coprocessor if iBoot left it stopped, as m1n1 does. */
-	if (priv->hw->keep_cc_fields)
+	/* T6050 / T8152: start the coprocessor if it was left stopped. */
+	if (priv->hw->keep_cc_fields || priv->hw->secure_reg_layout)
 		setbits_le32(priv->asc + REG_CPU_CTRL, REG_CPU_CTRL_RUN);
 	else if (!apple_nvme_ans_running(priv)) {
 		dev_err(dev, "ANS is not running (CPU_CTRL %#x, boot status %#x)\n",
@@ -854,7 +908,8 @@ static int apple_nvme_probe(struct udevice *dev)
 	if (priv->hw->post_m4) {
 		priv->base = dev_read_addr_name_ptr(dev, "nvme");
 		priv->asc = dev_read_addr_name_ptr(dev, "ans");
-		priv->nvmmu = dev_read_addr_name_ptr(dev, "nvmmu");
+		priv->nvmmu = priv->hw->shared_nvmmu ?
+			      priv->base : dev_read_addr_name_ptr(dev, "nvmmu");
 		if (!priv->base || !priv->asc || !priv->nvmmu)
 			return -EINVAL;
 	} else {
@@ -885,6 +940,8 @@ static int apple_nvme_probe(struct udevice *dev)
 
 	strcpy(priv->ndev.vendor, "Apple");
 	priv->ndev.max_ns_id = priv->hw->max_ns_id;
+	if (priv->hw->secure_reg_layout)
+		priv->ndev.qreg_shift = ANS_SECURE_QREG_SHIFT;
 	if (priv->hw->keep_cc_fields) {
 		priv->ndev.keep_cc_fields = true;
 		priv->ndev.aq_depth = ANS_MAX_QUEUE_DEPTH;
@@ -920,8 +977,22 @@ static int apple_nvme_remove(struct udevice *dev)
 		 */
 		if (nvme_retire_io_queues(dev))
 			printf("%s: could not delete the I/O queues\n", dev->name);
-		nvme_writeq(0, priv->base + ANS_IOSQ_BASE);
-		nvme_writeq(0, priv->base + ANS_IOCQ_BASE);
+		if (priv->hw->quiesce_on_remove && priv->woken && priv->rtk) {
+			if (!apple_nvme_disable_post_m4(priv)) {
+				int ret = apple_rtkit_shutdown(priv->rtk,
+							       APPLE_RTKIT_PWR_STATE_QUIESCED);
+
+				if (ret)
+					printf("%s: ANS RTKit quiesce failed (%d)\n",
+					       dev->name, ret);
+			}
+			debug("%s: handing over quiesced ANS (CC %#x CSTS %#x)\n",
+			      dev->name, readl(&priv->ndev.bar->cc),
+			      readl(&priv->ndev.bar->csts));
+			return 0;
+		}
+		nvme_writeq(0, priv->base + apple_nvme_qreg(priv, ANS_IOSQ_BASE));
+		nvme_writeq(0, priv->base + apple_nvme_qreg(priv, ANS_IOCQ_BASE));
 		debug("%s: handing over the live ANS session (CC %#x CSTS %#x)\n",
 		      dev->name, readl(&priv->ndev.bar->cc),
 		      readl(&priv->ndev.bar->csts));
@@ -957,6 +1028,8 @@ static const struct nvme_ops apple_nvme_ops = {
 };
 
 static const struct udevice_id apple_nvme_ids[] = {
+	{ .compatible = "apple,t8152-nvme-ans2",
+	  .data = (ulong)&apple_nvme_t8152_hw },
 	{ .compatible = "apple,t6050-nvme-ans2",
 	  .data = (ulong)&apple_nvme_t6050_hw },
 	{ .compatible = "apple,t6041-nvme-ans2",

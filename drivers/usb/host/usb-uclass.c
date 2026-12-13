@@ -12,6 +12,7 @@
 #include <uthread.h>
 #include <dm.h>
 #include <errno.h>
+#include <init.h>
 #include <log.h>
 #include <memalign.h>
 #include <usb.h>
@@ -398,6 +399,17 @@ int usb_init(void)
 	}
 
 	asynch_allowed = 1;
+
+	/*
+	 * When PCI_INIT_R is disabled, PCI-attached USB host controllers have
+	 * not been bound yet. Enumerate PCI before iterating UCLASS_USB so any
+	 * USB startup path (however spelled or invoked) discovers them.
+	 */
+	if (CONFIG_IS_ENABLED(PCI) &&
+	    (IS_ENABLED(CONFIG_USB_XHCI_PCI) ||
+	     IS_ENABLED(CONFIG_USB_EHCI_PCI) ||
+	     IS_ENABLED(CONFIG_USB_OHCI_PCI)))
+		pci_init();
 
 	ret = uclass_get(UCLASS_USB, &uc);
 	if (ret)

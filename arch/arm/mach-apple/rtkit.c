@@ -374,6 +374,11 @@ static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
 		if (ret < 0)
 			return ret;
 	}
+	/*
+	 * Firmware that enters AP power ON without sending an acknowledgment
+	 * still expects AP power to be quiesced on shutdown.
+	 */
+	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_ON;
 
 	return 0;
 }
@@ -483,7 +488,8 @@ wait_epmap:
 	if (reply & APPLE_RTKIT_MGMT_EPMAP_REPLY_MORE)
 		goto wait_epmap;
 
-	if (of_machine_is_compatible("apple,t6050"))
+	if (of_machine_is_compatible("apple,t6050") ||
+	    of_machine_is_compatible("apple,t8152"))
 		return apple_rtkit_boot_t6050(rtk, endpoints, nendpoints);
 
 	for (i = 0; i < nendpoints; i++) {

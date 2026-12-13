@@ -7,6 +7,7 @@
 #include <mailbox-uclass.h>
 #include <asm/io.h>
 #include <linux/apple-mailbox.h>
+#include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 
@@ -21,11 +22,24 @@
 #define REG_I2A_MSG0	0x830
 #define REG_I2A_MSG1	0x838
 
+/*
+ * T8152 post-office mailbox: counted FIFOs sharing a status register and
+ * transferring each 128-bit message with a single paired load/store.
+ */
+#define REG_FIFO_I2A_MSG0	0x00
+#define REG_FIFO_I2A_MSG1	0x08
+#define REG_FIFO_A2I_MSG0	0x10
+#define REG_FIFO_A2I_MSG1	0x18
+#define REG_FIFO_STAT		0x20
+#define  REG_FIFO_STAT_RX_COUNT	GENMASK(3, 0)
+#define  REG_FIFO_STAT_TX_FREE	GENMASK(11, 8)
+
 /* How long the coprocessor may leave the A2I FIFO full */
 #define APPLE_MBOX_TX_TIMEOUT_US	1000000
 
 struct apple_mbox_priv {
 	void *base;
+	bool counted_fifo;
 };
 
 static int apple_mbox_of_xlate(struct mbox_chan *chan,
@@ -43,6 +57,34 @@ static int apple_mbox_send(struct mbox_chan *chan, const void *data)
 	const struct apple_mbox_msg *msg = data;
 	u32 stat;
 
+	if (priv->counted_fifo) {
+		int ret;
+
+		ret = readl_poll_sleep_timeout(priv->base + REG_FIFO_STAT, stat,
+					       stat & REG_FIFO_STAT_TX_FREE, 1,
+					       APPLE_MBOX_TX_TIMEOUT_US);
+		if (ret)
+			return ret;
+
+#ifdef CONFIG_ARM64
+		{
+			u64 low = (u64)cpu_to_le64(msg->msg0);
+			u64 high = (u64)cpu_to_le64((u64)msg->msg1);
+
+			wmb();
+			asm volatile("stp %0, %1, [%2]"
+				     :
+				     : "r"(low), "r"(high),
+				       "r"(priv->base + REG_FIFO_A2I_MSG0)
+				     : "memory");
+		}
+#else
+		writeq(msg->msg0, priv->base + REG_FIFO_A2I_MSG0);
+		writeq(msg->msg1, priv->base + REG_FIFO_A2I_MSG1);
+#endif
+		return 0;
+	}
+
 	writeq(msg->msg0, priv->base + REG_A2I_MSG0);
 	writeq(msg->msg1, priv->base + REG_A2I_MSG1);
 
@@ -59,6 +101,29 @@ static int apple_mbox_recv(struct mbox_chan *chan, void *data)
 {
 	struct apple_mbox_priv *priv = dev_get_priv(chan->dev);
 	struct apple_mbox_msg *msg = data;
+
+	if (priv->counted_fifo) {
+		if (!(readl(priv->base + REG_FIFO_STAT) & REG_FIFO_STAT_RX_COUNT))
+			return -ENODATA;
+
+#ifdef CONFIG_ARM64
+		{
+			u64 low, high;
+
+			asm volatile("ldp %0, %1, [%2]"
+				     : "=&r"(low), "=&r"(high)
+				     : "r"(priv->base + REG_FIFO_I2A_MSG0)
+				     : "memory");
+			rmb();
+			msg->msg0 = le64_to_cpu(low);
+			msg->msg1 = (u32)le64_to_cpu(high);
+		}
+#else
+		msg->msg0 = readq(priv->base + REG_FIFO_I2A_MSG0);
+		msg->msg1 = readq(priv->base + REG_FIFO_I2A_MSG1);
+#endif
+		return 0;
+	}
 
 	if (readl(priv->base + REG_I2A_STAT) & REG_I2A_STAT_EMPTY)
 		return -ENODATA;
@@ -82,11 +147,16 @@ static int apple_mbox_probe(struct udevice *dev)
 	if (!priv->base)
 		return -EINVAL;
 
+	priv->counted_fifo = dev_get_driver_data(dev) != 0;
+
 	return 0;
 }
 
 static const struct udevice_id apple_mbox_of_match[] = {
-	{ .compatible = "apple,asc-mailbox-v4" },
+	{ .compatible = "apple,asc-mailbox-v4", .data = 0 },
+	{ .compatible = "apple,t8152-ans-mailbox", .data = 1 },
+	{ .compatible = "apple,t8152-smc-mailbox", .data = 1 },
+	{ .compatible = "apple,t8152-ascwrap-v8-mailbox", .data = 1 },
 	{ /* sentinel */ }
 };
 

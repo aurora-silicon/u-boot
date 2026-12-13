@@ -621,6 +621,11 @@ struct nvme_dev {
 	 * may set this before calling nvme_init().
 	 */
 	bool keep_cc_fields;
+	/*
+	 * Offset added to AQA, ASQ and ACQ within bar (Apple T8152 secure
+	 * register layout shifts queue registers by 0x4000).
+	 */
+	u32 qreg_shift;
 	u32 db_stride;
 	u32 ctrl_config;
 	struct nvme_bar __iomem *bar;

@@ -3,26 +3,27 @@
 Apple M6 Mac mini (J873g)
 =======================
 
-The initial T8152 port boots from RAM using the firmware-selected DockChannel
-UART. Build with ``make apple_j873_defconfig`` followed by ``make`` using an
-AArch64 GNU toolchain. Supply an external FDT from m1n1; the built-in M1 DT does
-not describe this board. The root must include ``apple,j873g`` and ``apple,t8152``.
-Use ``u-boot-nodtb.bin`` for RAM handoff.
+The T8152 port supports both RAM boot (``make apple_j873_defconfig``) and
+internal NVMe/EFI boot (``make apple_m1_defconfig``) using the firmware-selected
+DockChannel UART. Supply an external FDT from aura; the built-in M1 DT does
+not describe this board. The root must include ``apple,t8152`` (for example
+``apple,j873g``, ``apple,t8152``). Use ``u-boot-nodtb.bin`` for handoff.
 
-The FDT must describe one contiguous usable RAM bank, reserve the resident loader
-and all live allocations, and supply the inherited simple framebuffer if used.
+The FDT describes usable RAM banks, reserves the resident loader and all live
+allocations, and supplies the inherited simple framebuffer if used.
 The UART uses ``apple,dockchannel-uart`` with named ``config`` and ``data``
 register ranges and ``bootph-all``. The measured console windows are
 ``0x308128000`` and ``0x30812c000`` (each 16 KiB). Set ``/chosen/stdout-path`` to
-that node. Only the DockChannel I/O aperture is initially mapped.
+that node. The T8152 MMU map covers the SoC I/O aperture ``0x200000000`` to
+``0x600000000`` (DockChannel, WDT, SMC, ANS mailbox/SART/NVMe, UART, USB) along
+with all FDT DRAM banks and the inherited framebuffer.
 
-Storage, USB, networking, keyboard, SMP and EFI operating-system boot remain
-unqualified. Automatic boot and persistent EFI variable storage are disabled.
-Preserve the installed recovery loader.
-
-The generic Apple board code still links the USB and NVMe drivers. Leave these
-devices absent or disabled in the handoff FDT; their presence in the binary is
-not a claim of T8152 support.
+Internal ANS2 NVMe (``apple,t8152-nvme-ans2`` with SARTv4 ``apple,t8152-sart``
+and counted-FIFO ``apple,t8152-ans-mailbox``/``apple,t8152-smc-mailbox``) and
+EFI operating-system boot are supported with ``apple_m1_defconfig``. Aura
+quiesces ANS RTKit between stages; U-Boot wakes ANS to read the ESP and
+quiesces AP/IOP RTKit again on exit so Linux wakes ANS cleanly. USB, networking
+and built-in keyboard remain unqualified. Preserve the installed recovery loader.
 
 USB-C display handoff
 --------------------

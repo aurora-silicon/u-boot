@@ -507,19 +507,24 @@ static int nvme_configure_admin_queue(struct nvme_dev *dev)
 
 	dev->page_size = 1 << page_shift;
 
-	if (dev->keep_cc_fields) {
-		nvme_writeq((ulong)nvmeq->sq_cmds, &dev->bar->asq);
-		nvme_writeq((ulong)nvmeq->cqes, &dev->bar->acq);
-		writel(aqa, &dev->bar->aqa);
-	} else {
-		dev->ctrl_config = NVME_CC_CSS_NVM;
-		dev->ctrl_config |= (page_shift - 12) << NVME_CC_MPS_SHIFT;
-		dev->ctrl_config |= NVME_CC_ARB_RR | NVME_CC_SHN_NONE;
-		dev->ctrl_config |= NVME_CC_IOSQES | NVME_CC_IOCQES;
+	{
+		struct nvme_bar __iomem *qbar =
+			(void __iomem *)dev->bar + dev->qreg_shift;
 
-		writel(aqa, &dev->bar->aqa);
-		nvme_writeq((ulong)nvmeq->sq_cmds, &dev->bar->asq);
-		nvme_writeq((ulong)nvmeq->cqes, &dev->bar->acq);
+		if (dev->keep_cc_fields) {
+			nvme_writeq((ulong)nvmeq->sq_cmds, &qbar->asq);
+			nvme_writeq((ulong)nvmeq->cqes, &qbar->acq);
+			writel(aqa, &qbar->aqa);
+		} else {
+			dev->ctrl_config = NVME_CC_CSS_NVM;
+			dev->ctrl_config |= (page_shift - 12) << NVME_CC_MPS_SHIFT;
+			dev->ctrl_config |= NVME_CC_ARB_RR | NVME_CC_SHN_NONE;
+			dev->ctrl_config |= NVME_CC_IOSQES | NVME_CC_IOCQES;
+
+			writel(aqa, &qbar->aqa);
+			nvme_writeq((ulong)nvmeq->sq_cmds, &qbar->asq);
+			nvme_writeq((ulong)nvmeq->cqes, &qbar->acq);
+		}
 	}
 
 	result = nvme_enable_ctrl(dev);

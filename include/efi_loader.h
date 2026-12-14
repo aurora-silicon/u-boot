@@ -620,6 +620,7 @@ void *efi_get_configuration_table(const efi_guid_t *guid);
 /* Record a loaded EFI image in /chosen/aurora,boot-security of the OS FDT */
 void efi_aurora_measure(const void *efi, size_t efi_size, bool authenticated);
 void efi_aurora_flush(void *fdt);
+void efi_aurora_reserve_room(void *fdt, size_t alloc_size);
 /* FDT space every efi_aurora_measure() record of one boot fits in */
 #define EFI_AURORA_FDT_ROOM	0x1000
 /* Install device tree */

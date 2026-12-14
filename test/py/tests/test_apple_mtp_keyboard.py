@@ -310,37 +310,3 @@ int main(void) {
                     '-fsanitize=undefined', '-fno-sanitize-recover=all',
                     str(c), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-
-
-def test_mtp_os_owned(tmp_path):
-    """Keep the live inventory path without taking over an OS-owned helper."""
-    root = Path(__file__).resolve().parents[3]
-    text = (root / 'drivers/input/apple_mtp_kbd.c').read_text()
-    start = text.index('static bool apple_mtp_kbd_os_owned(')
-    code = text[start:text.index('\n}', start) + 2]
-    unit = r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <string.h>
-struct udevice { const char *compat; bool keep; };
-typedef struct udevice *ofnode;
-#define dev_ofnode(d) (d)
-#define ofnode_parse_phandle(n, p, i) (n)
-#define ofnode_valid(n) ((n) != NULL)
-#define apple_rtkit_helper_keeps_running(n) ((n)->keep)
-#define ofnode_device_is_compatible(n, s) (!strcmp((n)->compat, s))
-''' + code + r'''
-int main(void)
-{
-    assert(!apple_mtp_kbd_os_owned(NULL));
-    assert(!apple_mtp_kbd_os_owned(&(struct udevice){"apple,t8112-mtp", true}));
-    assert(!apple_mtp_kbd_os_owned(&(struct udevice){"apple,t8122-mtp", true}));
-    assert(apple_mtp_kbd_os_owned(&(struct udevice){"apple,t6030-mtp", true}));
-    assert(apple_mtp_kbd_os_owned(&(struct udevice){"unknown", true}));
-    assert(!apple_mtp_kbd_os_owned(&(struct udevice){"unknown", false}));
-}
-'''
-    c, binary = tmp_path / 'owned.c', tmp_path / 'owned'
-    c.write_text(unit)
-    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)

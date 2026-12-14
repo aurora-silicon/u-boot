@@ -441,6 +441,36 @@ int main(void) {
     subprocess.run([str(binary)], check=True)
 
 
+def test_mtp_os_owned(tmp_path):
+    """Keep the live inventory path without taking over an OS-owned helper."""
+    root = Path(__file__).resolve().parents[3]
+    text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
+    start = text.index('static bool rtkit_helper_os_owned(')
+    code = text[start:text.index('\n}', start) + 2]
+    unit = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+struct node { const char *compat; bool keep; };
+typedef struct node *ofnode;
+#define apple_rtkit_helper_keeps_running(n) ((n)->keep)
+#define ofnode_device_is_compatible(n, s) (!strcmp((n)->compat, s))
+''' + code + r'''
+int main(void)
+{
+    assert(!rtkit_helper_os_owned(&(struct node){"apple,t8112-mtp", true}));
+    assert(!rtkit_helper_os_owned(&(struct node){"apple,t8122-mtp", true}));
+    assert(rtkit_helper_os_owned(&(struct node){"apple,t6030-mtp", true}));
+    assert(rtkit_helper_os_owned(&(struct node){"unknown", true}));
+    assert(!rtkit_helper_os_owned(&(struct node){"unknown", false}));
+}
+'''
+    c, binary = tmp_path / 'owned.c', tmp_path / 'owned'
+    c.write_text(unit)
+    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 def test_mtp_helper_requires_usable_stream(tmp_path):
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
@@ -453,8 +483,9 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
 #include <string.h>
 typedef int ofnode;
 struct ofnode_phandle_args { int node, args_count; unsigned int args[5]; };
-static bool enabled, halted, disabled;
+static bool enabled, halted, disabled, owned;
 static int streams = 1, cells = 1, sid = 1, error;
+static bool rtkit_helper_os_owned(ofnode n) { (void)n; return owned; }
 static bool apple_mtp_halted_for_os(void) { return halted; }
 static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
@@ -509,6 +540,10 @@ int main(void) {
     disabled = true;
     assert(!apple_rtkit_helper_allowed(2));
     disabled = false;
+    owned = true;
+    assert(!apple_rtkit_helper_allowed(2));
+    assert(!apple_rtkit_helper_allowed(0));
+    owned = false;
     halted = true;
     assert(!apple_rtkit_helper_allowed(2));
     return 0;

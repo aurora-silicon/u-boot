@@ -131,6 +131,22 @@ static void deliver(struct input_config *input,u8 iface,const void *data,size_t 
     assert(!hdr_queued&&!rx_pending);
     assert(expected_error ? ret==expected_error : ret>=0);expected_error=0;
 }
+static void deliver_ts(struct input_config *input,u8 iface,u8 flags,const void *data,size_t size) {
+    static const u8 stamp[DCHID_TS_SIZE]={1,2,3,4,5,6,7,8};
+    struct dchid_hdr hdr={.hdr_len=8,.channel=DCHID_CHANNEL_REPORT_TS,.iface=iface,
+                          .length=sizeof(struct dchid_subhdr)+DCHID_TS_SIZE+ALIGN(size,4)};
+    struct dchid_subhdr sub={.flags=flags,.length=size};
+    memset(wire,0,sizeof(wire));memcpy(wire,&sub,sizeof(sub));
+    memcpy(wire+sizeof(sub),stamp,sizeof(stamp));
+    memcpy(wire+sizeof(sub)+sizeof(stamp),data,size);
+    wire_size=hdr.length+4;
+    u32 checksum=0xffffffff-dchid_sum(&hdr,sizeof(hdr))-dchid_sum(wire,hdr.length);
+    memcpy(wire+hdr.length,&checksum,4);
+    ticks+=10;queued_hdr=hdr;hdr_queued=true;rx_pending=sizeof(hdr)+wire_size;
+    int ret=mtp_kbd_check_live(input);rx_at=ticks;
+    assert(!hdr_queued&&!rx_pending);
+    assert(expected_error ? ret==expected_error : ret>=0);expected_error=0;
+}
 /* Poll an empty FIFO exactly ms after the poll that received the last packet. */
 static void poll_quiet(struct input_config *input,ulong ms) {
     assert(ms&&rx_at+ms-1>=ticks);ticks=rx_at+ms-1;
@@ -171,6 +187,20 @@ int main(void) {
     key.keycode[0]=0;deliver(&uc.input,3,&key,sizeof(key),false,false);assert(key_count==2&&keys[1]==KEY_A&&releases[1]);
     key.keycode[0]=0x52;deliver(&uc.input,3,&key,sizeof(key),false,false);assert(key_count==3&&keys[2]==KEY_UP&&!releases[2]);
     key.keycode[0]=0;deliver(&uc.input,3,&key,sizeof(key),false,false);assert(key_count==4&&releases[3]);
+    /* Timestamped input reports (channel 0x14) carry an 8-byte timestamp. */
+    key.keycode[0]=0x51;deliver_ts(&uc.input,3,0,&key,sizeof(key));assert(key_count==5&&keys[4]==KEY_DOWN&&!releases[4]);
+    key.keycode[0]=0;deliver_ts(&uc.input,3,0,&key,sizeof(key));assert(key_count==6&&keys[5]==KEY_DOWN&&releases[5]);
+    /* Non-input-report group flags on channel 0x14 are ignored. */
+    key.keycode[0]=0x52;deliver_ts(&uc.input,3,DCHID_FLAGS_FEATURE_SET,&key,sizeof(key));assert(key_count==6);
+    /* A timestamped report shorter than subheader + timestamp fails closed. */
+    {
+        struct dchid_hdr badts={.hdr_len=8,.channel=DCHID_CHANNEL_REPORT_TS,.iface=3,.length=sizeof(struct dchid_subhdr)+4};
+        memset(wire,0,badts.length+4);wire_size=badts.length+4;
+        u32 sum=0xffffffff-dchid_sum(&badts,sizeof(badts))-dchid_sum(wire,badts.length);
+        memcpy(wire+badts.length,&sum,4);
+        assert(apple_mtp_kbd_check_announce(&uc.input,&badts)==-EBADMSG);
+        priv.handoff_error=0;invalidations=0;
+    }
     /* A valid short command ACK is not a truncated REPORT subheader. */
     struct dchid_hdr ack={.hdr_len=8,.channel=DCHID_CHANNEL_CMD,.length=4};
     memset(wire,0,8);wire_size=8;

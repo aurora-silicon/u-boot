@@ -374,6 +374,7 @@ static void test_retain_bypass_remove(void)
     mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
     assert(apple_dart_probe(&dev) == 0);
     assert(priv.bypass == 1 && live_allocs == 0 && lmb_active == 1);
+    assert(mmio_regs[DART_T8110_SID_ENABLE_BASE / 4] == ~0U);
     assert(apple_dart_retain_bypass(&dev) == 0);
     mmio_tcr_writes = 0;
     mmio_ttbr_writes = 0;

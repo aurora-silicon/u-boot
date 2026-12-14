@@ -332,6 +332,9 @@ static int apple_dart_probe(struct udevice *dev)
 
 	params2 = readl(priv->base + DART_PARAMS2);
 	if (params2 & DART_PARAMS2_BYPASS_SUPPORT) {
+		/* Enable all streams before entering bypass. */
+		for (i = 0; i < DIV_ROUND_UP(priv->nsid, 32); i++)
+			writel(~0, priv->base + DART_SID_ENABLE(priv, i));
 		for (sid = 0; sid < priv->nsid; sid++) {
 			writel(priv->tcr_bypass,
 			       priv->base + DART_TCR(priv, sid));

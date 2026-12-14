@@ -241,8 +241,9 @@ int main(void)
 def test_j713_finishes_late_startup_requests(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     text = (repo / 'arch/arm/mach-apple/board.c').read_text()
-    start = text.index('static int j713_prepare_input(ofnode node)')
-    production = text[start:text.index('\n}', start) + 2]
+    start = text.index('ofnode apple_mtp_input(ofnode helper)')
+    prepare = text.index('static int j713_prepare_input(ofnode node)')
+    production = text[start:text.index('\n}', prepare) + 2]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -262,9 +263,16 @@ static int polls, fault, ready;
 static ulong ticks;
 static int ofnode_valid(ofnode n) { return n != 0; }
 static int uclass_get_device_by_ofnode(int cls, ofnode n, struct udevice **dev)
-{ assert(n == 1); *dev = &helper; return fault == 1 ? -EIO : 0; }
-static ofnode ofnode_get_aliases_node(const char *s) { return 3; }
-static ofnode ofnode_get_parent(ofnode n) { return 2; }
+{ assert(n == 1 && fault < 4); *dev = &helper; return fault == 1 ? -EIO : 0; }
+#define ofnode_for_each_compatible_node(n, c) for (n = 2; n == 2; n++)
+static ofnode ofnode_null(void) { return 0; }
+static int ofnode_is_enabled(ofnode n) { return fault != n + 4; }
+static int ofnode_equal(ofnode a, ofnode b) { return a == b; }
+static ofnode ofnode_get_parent(ofnode n) { return 4; }
+static ofnode ofnode_find_subnode(ofnode n, const char *s)
+{ assert(n == 2 && !strcmp(s, "keyboard")); return fault == 4 ? 0 : 3; }
+static ofnode ofnode_parse_phandle(ofnode n, const char *s, int i)
+{ assert(!strcmp(s, "apple,helper-cpu")); return fault == 5 ? 8 : 1; }
 static int ofnode_stringlist_search(ofnode n, const char *p, const char *s) { return 3; }
 static fdt_addr_t ofnode_get_addr_index(ofnode n, int index) { return 0x394b34000; }
 static uint32_t readl(void *addr)
@@ -279,6 +287,8 @@ int main(void)
 {
  /* No enabled retained MTP: nothing is started. */
  assert(j713_prepare_input(0) == -ENODEV && !polls && !ready);
+ for (fault = 4; fault <= 8; fault++)
+  assert(j713_prepare_input(1) == -ENODEV && !polls && !ready);
  for (fault = 0; fault < 4; fault++) {
   polls = ticks = ready = 0;
   assert(j713_prepare_input(1) == (fault == 0 ? 0 : fault == 2 ? -ETIMEDOUT : -EIO));
@@ -442,10 +452,21 @@ def test_t6041_helper_requires_keyboard_config(tmp_path):
 #include <string.h>
 typedef int ofnode;
 static bool enabled;
+static bool halted;
+static bool apple_mtp_halted_for_os(void) { return halted; }
+static int streams;
+static int ofnode_count_phandle_with_args(ofnode node, const char *name,
+                                         const char *cells, int count) {
+    assert(node == 2 && !strcmp(name, "iommus"));
+    assert(!strcmp(cells, "#iommu-cells") && !count);
+    return streams;
+}
 #define CONFIG_APPLE_MTP_KEYB 1
 #define IS_ENABLED(x) (enabled)
 /* No board is asked: the T6041 helper node decides. */
 static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
+    if (node == 2)
+        return !strcmp(compat, "apple,mtp");
     return node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4");
 }
 ''' + text[start:end] + r'''
@@ -454,6 +475,12 @@ int main(void) {
     enabled = true;
     assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(0));
+    /* Missing, invalid or multiple streams cannot be handed off. */
+    for (streams = -1; streams <= 2; streams++)
+        assert(apple_rtkit_helper_allowed(2) == (streams == 1));
+    streams = 1;
+    halted = true;
+    assert(!apple_rtkit_helper_allowed(2));
     return 0;
 }
 '''

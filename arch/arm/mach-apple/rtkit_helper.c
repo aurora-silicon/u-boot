@@ -249,11 +249,38 @@ static void shmem_destroy(void *cookie, struct apple_rtkit_buffer *buf) {
 }
 
 /*
+ * The earlier stage hands an MTP to the OS halted when the device tree names
+ * it, by its ADT path, in /chosen/linux-enablement-mac,dapf-halted-handoff.
+ * The OS then cold-starts it, and MTP firmware that has run once does not
+ * survive a second start, so U-Boot must not start it either.
+ */
+static bool apple_mtp_halted_for_os(void)
+{
+	ofnode chosen = ofnode_path("/chosen");
+
+	return ofnode_valid(chosen) &&
+	       ofnode_stringlist_search(chosen,
+					"linux-enablement-mac,dapf-halted-handoff",
+					"/arm-io/mtp") >= 0;
+}
+
+/*
  * Keep T8140 MTP and its DART untouched in the default build.  Never touch
  * the T6040/T6041 MTP except for its retained handoff.
  */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
+	/*
+	 * Both the helper and the keyboard check this before binding. We
+	 * can hand off only one DART stream. Starting an MTP with a separate
+	 * receive stream and stopping it on error loses Linux input until
+	 * the next boot. Leave that session and its DART untouched.
+	 */
+	if (ofnode_device_is_compatible(node, "apple,mtp") &&
+	    (apple_mtp_halted_for_os() ||
+	     ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0) != 1))
+		return false;
+
 	if (ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4"))
 		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
 

@@ -123,6 +123,9 @@ long sandbox_i2c_rtc_get_set_base_time(struct udevice *dev, long base_time);
 
 int sandbox_usb_keyb_add_string(struct udevice *dev, const char *str);
 
+/* Exchange the boot mouse and keyboard interfaces for composite USB tests. */
+void sandbox_usb_keyb_swap_interfaces(void);
+
 /**
  * sandbox_osd_get_mem() - get the internal memory of a sandbox OSD
  *

@@ -484,3 +484,16 @@ static int dm_test_usb_keyb(struct unit_test_state *uts)
 	return 0;
 }
 DM_TEST(dm_test_usb_keyb, UTF_SCAN_PDATA | UTF_SCAN_FDT);
+
+/* Run the same key and escape-sequence checks with a mouse listed first. */
+static int dm_test_usb_keyb_second(struct unit_test_state *uts)
+{
+	int ret;
+
+	sandbox_usb_keyb_swap_interfaces();
+	ret = dm_test_usb_keyb(uts);
+	sandbox_usb_keyb_swap_interfaces();
+
+	return ret;
+}
+DM_TEST(dm_test_usb_keyb_second, UTF_SCAN_PDATA | UTF_SCAN_FDT);

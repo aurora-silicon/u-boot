@@ -635,12 +635,13 @@ static ofnode usb_get_ofnode(struct udevice *hub, int port)
  * This only looks at certain fields in the descriptor.
  */
 static int usb_find_and_bind_driver(struct udevice *parent,
-				    struct usb_device_descriptor *desc,
-				    struct usb_interface_descriptor *iface,
+				    struct usb_device *udev,
 				    int bus_seq, int devnum, int port,
 				    struct udevice **devp)
 {
 	struct usb_driver_entry *start, *entry;
+	struct usb_interface_descriptor *iface;
+	int ifnum = 0;
 	int n_ents;
 	int ret;
 	char name[34], *str;
@@ -650,6 +651,9 @@ static int usb_find_and_bind_driver(struct udevice *parent,
 	debug("%s: Searching for driver\n", __func__);
 	start = ll_entry_start(struct usb_driver_entry, usb_driver_entry);
 	n_ents = ll_entry_count(struct usb_driver_entry, usb_driver_entry);
+
+next_interface:
+	iface = &udev->config.if_desc[ifnum].desc;
 	for (entry = start; entry != start + n_ents; entry++) {
 		const struct usb_device_id *id;
 		struct udevice *dev;
@@ -657,7 +661,9 @@ static int usb_find_and_bind_driver(struct udevice *parent,
 		struct usb_dev_plat *plat;
 
 		for (id = entry->match; id->match_flags; id++) {
-			if (!usb_match_one_id(desc, iface, id))
+			if (ifnum && !(id->match_flags & USB_DEVICE_ID_MATCH_ACTIVE_INTF))
+				continue;
+			if (!usb_match_one_id(&udev->descriptor, iface, id))
 				continue;
 
 			drv = entry->driver;
@@ -681,6 +687,17 @@ static int usb_find_and_bind_driver(struct udevice *parent,
 			return 0;
 		}
 	}
+
+	/*
+	 * Keep the first interface's driver on composite devices. Before
+	 * binding the generic driver, try later interfaces only for drivers
+	 * that can select their own interface at probe time. Only the boot
+	 * keyboard driver opts in.
+	 */
+	ifnum++;
+	if (IS_ENABLED(CONFIG_USB_KEYBOARD) &&
+	    ifnum < USB_MAX_ACTIVE_INTERFACES && ifnum < udev->config.no_of_if)
+		goto next_interface;
 
 	/* Bind a generic driver so that the device can be used */
 	snprintf(name, sizeof(name), "generic_bus_%x_dev_%x", bus_seq, devnum);
@@ -789,8 +806,7 @@ int usb_scan_device(struct udevice *parent, int port,
 	if (ret) {
 		if (ret != -ENOENT)
 			return ret;
-		ret = usb_find_and_bind_driver(parent, &udev->descriptor,
-					       iface,
+		ret = usb_find_and_bind_driver(parent, udev,
 					       dev_seq(udev->controller_dev),
 					       udev->devnum, port, &dev);
 		if (ret)

@@ -441,9 +441,10 @@ int main(void) {
     subprocess.run([str(binary)], check=True)
 
 
-def test_t6041_helper_requires_keyboard_config(tmp_path):
+def test_mtp_helper_requires_usable_stream(tmp_path):
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
+    cap = text.index('static bool rtkit_helper_dram_capable(')
     start = text.index('bool apple_rtkit_helper_allowed(')
     end = text.index('\n}', start) + 2
     unit = r'''
@@ -451,34 +452,63 @@ def test_t6041_helper_requires_keyboard_config(tmp_path):
 #include <stdbool.h>
 #include <string.h>
 typedef int ofnode;
-static bool enabled;
-static bool halted;
+struct ofnode_phandle_args { int node, args_count; unsigned int args[5]; };
+static bool enabled, halted, disabled;
+static int streams = 1, cells = 1, sid = 1, error;
 static bool apple_mtp_halted_for_os(void) { return halted; }
-static int streams;
+static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
-                                         const char *cells, int count) {
-    assert(node == 2 && !strcmp(name, "iommus"));
-    assert(!strcmp(cells, "#iommu-cells") && !count);
+                                         const char *keys, int count) {
+    assert(node && !strcmp(name, "iommus"));
+    assert(!strcmp(keys, "#iommu-cells") && !count);
     return streams;
+}
+static int ofnode_parse_phandle_with_args(ofnode n, const char *name,
+                                          const char *keys, int count, int i,
+                                          struct ofnode_phandle_args *args) {
+    assert(ofnode_count_phandle_with_args(n, name, keys, count) == 1 && !i);
+    args->node = 42;
+    args->args_count = cells;
+    args->args[0] = sid;
+    return error;
 }
 #define CONFIG_APPLE_MTP_KEYB 1
 #define IS_ENABLED(x) (enabled)
-/* No board is asked: the T6041 helper node decides. */
 static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
-    if (node == 2)
-        return !strcmp(compat, "apple,mtp");
-    return node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4");
+    if (!strcmp(compat, "apple,mtp"))
+        return node != 0;
+    return (node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4")) ||
+           (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4"));
 }
-''' + text[start:end] + r'''
+''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[start:end] + r'''
 int main(void) {
     assert(!apple_rtkit_helper_allowed(1));
+    assert(!apple_rtkit_helper_allowed(3));
     enabled = true;
-    assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(0));
-    /* Missing, invalid or multiple streams cannot be handed off. */
     for (streams = -1; streams <= 2; streams++)
         assert(apple_rtkit_helper_allowed(2) == (streams == 1));
     streams = 1;
+    sid = 0;
+    assert(!apple_rtkit_helper_allowed(2));
+    assert(apple_rtkit_helper_allowed(1));
+    assert(apple_rtkit_helper_allowed(3));
+    sid = 2;
+    assert(!apple_rtkit_helper_allowed(2));
+    sid = 1;
+    cells = 5;
+    assert(apple_rtkit_helper_allowed(2));
+    cells = 2;
+    assert(!apple_rtkit_helper_allowed(2));
+    cells = 0;
+    assert(!apple_rtkit_helper_allowed(2));
+    cells = 1;
+    error = -1;
+    assert(!apple_rtkit_helper_allowed(2));
+    error = 0;
+    disabled = true;
+    assert(!apple_rtkit_helper_allowed(2));
+    disabled = false;
     halted = true;
     assert(!apple_rtkit_helper_allowed(2));
     return 0;

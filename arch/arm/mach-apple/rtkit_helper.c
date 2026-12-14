@@ -91,11 +91,16 @@ static bool rtkit_helper_inventory_handoff(struct udevice *dev)
 	return apple_rtkit_helper_keeps_running(dev_ofnode(dev));
 }
 
+static bool rtkit_helper_dram_capable(ofnode node)
+{
+	return ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+}
+
 static bool rtkit_helper_uses_dram(struct udevice *dev)
 {
 	return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-	       (device_is_compatible(dev, "apple,t8140-rtk-helper-asc4") ||
-		device_is_compatible(dev, "apple,t6041-rtk-helper-asc4"));
+	       rtkit_helper_dram_capable(dev_ofnode(dev));
 }
 
 /*
@@ -264,28 +269,31 @@ static bool apple_mtp_halted_for_os(void)
 					"/arm-io/mtp") >= 0;
 }
 
-/*
- * Keep T8140 MTP and its DART untouched in the default build.  Never touch
- * the T6040/T6041 MTP except for its retained handoff.
- */
+/* Both the helper and the keyboard check this before binding. */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
-	/*
-	 * Both the helper and the keyboard check this before binding. We
-	 * can hand off only one DART stream. Starting an MTP with a separate
-	 * receive stream and stopping it on error loses Linux input until
-	 * the next boot. Leave that session and its DART untouched.
-	 */
-	if (ofnode_device_is_compatible(node, "apple,mtp") &&
-	    (apple_mtp_halted_for_os() ||
-	     ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0) != 1))
+	bool dram = rtkit_helper_dram_capable(node);
+	struct ofnode_phandle_args args;
+
+	if (dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+		return false;
+	if (!ofnode_device_is_compatible(node, "apple,mtp"))
+		return true;
+
+	/* Starting a second epoch can lose Linux input until the next boot. */
+	if (apple_mtp_halted_for_os() ||
+	    ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0) != 1 ||
+	    ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
+	    (args.args_count != 1 && args.args_count != 5) ||
+	    !ofnode_is_enabled(args.node))
 		return false;
 
-	if (ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4"))
-		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
-
-	return !ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
-	       IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
+	/*
+	 * A single specifier need not mean stream 1. The generic live
+	 * handoff uses zero to mean no inherited stream. Only helpers
+	 * with a separate DRAM handoff can start on stream 0.
+	 */
+	return args.args[0] == 1 || (!args.args[0] && dram);
 }
 
 static int rtkit_helper_bind(struct udevice *dev)

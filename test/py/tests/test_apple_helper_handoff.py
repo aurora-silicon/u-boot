@@ -736,3 +736,95 @@ int main(void)
                     '-fsanitize=undefined', '-fno-sanitize-recover=all',
                     str(c), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_helper_probe_failure_releases_bypass(tmp_path):
+    """A failed retained-helper probe must release the DART bypass hold."""
+    repo = Path(__file__).resolve().parents[3]
+    text = (repo / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
+    start = text.index('static int rtkit_helper_probe(')
+    production = text[start:text.index('static void rtkit_helper_stop(', start)]
+    unit = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+#define REG_CPU_CTRL 0x0044
+#define REG_CPU_CTRL_RUN BIT(4)
+#define APPLE_RTKIT_PWR_STATE_ON 0x220
+struct mbox_chan { int id; };
+struct apple_rtkit { int dummy; };
+struct udevice { void *priv; };
+struct rtkit_helper_priv {
+    void *asc;
+    struct mbox_chan chan;
+    struct apple_rtkit *rtk;
+    struct udevice *dart;
+};
+static u32 fake_asc[0x20];
+static struct udevice fake_dart;
+static struct apple_rtkit fake_rtk;
+static int boot_rc, ap_rc, retained, released, freed;
+static struct rtkit_helper_priv *dev_get_priv(struct udevice *d) { return d->priv; }
+static void *dev_read_addr_ptr(struct udevice *d) { (void)d; return fake_asc; }
+static int mbox_get_by_index(struct udevice *d, int i, struct mbox_chan *c)
+{ (void)d; (void)i; c->id = 1; return 0; }
+static bool rtkit_helper_uses_dram(struct udevice *d) { (void)d; return true; }
+static bool rtkit_helper_j713_handoff(struct udevice *d) { (void)d; return true; }
+static bool rtkit_helper_inventory_handoff(struct udevice *d) { (void)d; return false; }
+static void rtkit_helper_read_dma_window(struct udevice *d)
+{ ((struct rtkit_helper_priv *)d->priv)->dart = &fake_dart; }
+static int apple_dart_retain_bypass(struct udevice *d)
+{ assert(d == &fake_dart); retained++; return 0; }
+static void apple_dart_release_bypass(struct udevice *d)
+{ if (d == &fake_dart) released++; }
+static u32 readl(void *addr) { return *(volatile u32 *)addr; }
+static void writel(u32 v, void *addr) { *(volatile u32 *)addr = v; }
+static struct apple_rtkit *apple_rtkit_init(struct mbox_chan *c, void *ck,
+                                            void *s, void *d)
+{ (void)c; (void)ck; (void)s; (void)d; return &fake_rtk; }
+static void shmem_setup(void) {}
+static void shmem_destroy(void) {}
+static int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *r, u32 mask)
+{ (void)r; (void)mask; return boot_rc; }
+static int apple_rtkit_boot(struct apple_rtkit *r) { (void)r; return 0; }
+static int apple_rtkit_set_ap_power(struct apple_rtkit *r, int p)
+{ (void)r; (void)p; return ap_rc; }
+static void apple_rtkit_free(struct apple_rtkit *r) { assert(r == &fake_rtk); freed++; }
+''' + production + r'''
+int main(void)
+{
+    struct rtkit_helper_priv priv;
+    struct udevice dev = { .priv = &priv };
+
+    /* Boot failure must stop ASC, free RTKit, and release DART bypass. */
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    retained = released = freed = 0;
+    boot_rc = -ETIMEDOUT; ap_rc = 0;
+    assert(rtkit_helper_probe(&dev) == -ETIMEDOUT);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(retained == 1 && released == 1 && freed == 1 && !priv.rtk);
+
+    /* AP power failure must also release DART bypass. */
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    retained = released = freed = 0;
+    boot_rc = 0; ap_rc = -EIO;
+    assert(rtkit_helper_probe(&dev) == -EIO);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(retained == 1 && released == 1 && freed == 1 && !priv.rtk);
+
+    return 0;
+}
+'''
+    c, binary = tmp_path / 'probe_fail.c', tmp_path / 'probe_fail'
+    c.write_text(unit)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

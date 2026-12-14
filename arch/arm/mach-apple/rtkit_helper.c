@@ -397,6 +397,7 @@ err_stop:
 	if (priv->rtk)
 		apple_rtkit_free(priv->rtk);
 	priv->rtk = NULL;
+	apple_dart_release_bypass(priv->dart);
 	return ret;
 }
 

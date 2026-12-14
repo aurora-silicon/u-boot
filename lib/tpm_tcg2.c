@@ -284,6 +284,7 @@ static int tcg2_replay_eventlog(struct tcg2_event_log *elog,
 				struct tpml_digest_values *digest_list,
 				u32 log_position)
 {
+	const u32 first_event = log_position;
 	const u32 offset = offsetof(struct tcg_pcr_event2, digests) +
 		offsetof(struct tpml_digest_values, digests);
 	u32 event_size;
@@ -302,8 +303,17 @@ static int tcg2_replay_eventlog(struct tcg2_event_log *elog,
 		pos = offsetof(struct tcg_pcr_event2, pcr_index);
 		pcr = get_unaligned_le32(log + pos);
 		pos = offsetof(struct tcg_pcr_event2, event_type);
-		if (!get_unaligned_le32(log + pos))
+		if (!get_unaligned_le32(log + pos)) {
+			/*
+			 * Firmware may reserve more space than its measured log
+			 * occupies. Keep the parsed prefix when PCRs are already
+			 * extended and the entire unused tail is zero.
+			 */
+			if (!digest_list->count && log_position > first_event &&
+			    !memchr_inv(log, 0, elog->log_size - log_position))
+				break;
 			return 0;
+		}
 
 		pos = offsetof(struct tcg_pcr_event2, digests) +
 			offsetof(struct tpml_digest_values, count);

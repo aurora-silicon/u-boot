@@ -48,7 +48,7 @@ static struct { void *unused; typeof(board) *bd; } global = {.bd = &board}, *gd 
 static const char *soc;
 static bool have_fb;
 static bool of_machine_is_compatible(const char *s)
-{ return !strcmp(s, soc) || !strcmp(s, "apple,j873g"); }
+{ return !strcmp(s, soc); }
 static ofnode ofnode_path(const char *s) { return have_fb; }
 static bool ofnode_valid(ofnode n) { return n; }
 static u64 ofnode_get_addr_size(ofnode n, const char *s, u64 *size)
@@ -132,8 +132,8 @@ int main(int argc, char **argv)
     binary = tmp_path / 'apple-map'
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', str(c), '-o', str(binary)], check=True)
     for soc in ('apple,t8103', 'apple,t8112', 'apple,t6000', 'apple,t6002', 'apple,t6020',
-                'apple,t6022', 'apple,t8122', 'apple,t6030', 'apple,t8132', 'apple,t8140',
-                'apple,t6040', 'apple,t6050', 'apple,t8142', 'apple,t8152'):
-        for banks in (1, 2, 16):
+                'apple,t6022', 'apple,t8122', 'apple,t6030', 'apple,t6031', 'apple,t8132',
+                'apple,t8140', 'apple,t6040', 'apple,t6050', 'apple,t8142', 'apple,t8152'):
+        for banks in range(1, 17):
             for fb in (0, 1):
                 subprocess.run([str(binary), soc, str(banks), str(fb)], check=True)

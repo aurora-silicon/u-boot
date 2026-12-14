@@ -221,7 +221,7 @@ static int apple_pcie_setup_refclk(struct apple_pcie_priv *pcie,
 				       stat, stat & PHY_LANE_CFG_REFCLK0ACK,
 				       100, 50000);
 	if (res < 0)
-		return res;
+		goto err_clear_cfgacc;
 
 	rmw_set(PHY_LANE_CFG_REFCLK1REQ, port->phy + PHY_LANE_CFG);
 	res = readl_poll_sleep_timeout(port->phy + PHY_LANE_CFG,
@@ -229,7 +229,7 @@ static int apple_pcie_setup_refclk(struct apple_pcie_priv *pcie,
 				       100, 50000);
 
 	if (res < 0)
-		return res;
+		goto err_clear_cfgacc;
 
 	if (pcie->hw->phy_lane_ctl)
 		rmw_clear(PHY_LANE_CTL_CFGACC, port->phy + pcie->hw->phy_lane_ctl);
@@ -240,6 +240,22 @@ static int apple_pcie_setup_refclk(struct apple_pcie_priv *pcie,
 		rmw_set(PORT_REFCLK_EN, port->base + pcie->hw->port_refclk);
 
 	return 0;
+
+err_clear_cfgacc:
+	if (pcie->hw->phy_lane_ctl)
+		rmw_clear(PHY_LANE_CTL_CFGACC, port->phy + pcie->hw->phy_lane_ctl);
+	return res;
+}
+
+static void apple_pcie_free_ports(struct apple_pcie_priv *pcie)
+{
+	struct apple_pcie_port *port, *tmp;
+
+	list_for_each_entry_safe(port, tmp, &pcie->ports, entry) {
+		list_del(&port->entry);
+		gpio_free_list_nodev(&port->reset, 1);
+		devm_kfree(pcie->dev, port);
+	}
 }
 
 static int apple_pcie_setup_port(struct apple_pcie_priv *pcie, ofnode np)
@@ -257,13 +273,15 @@ static int apple_pcie_setup_port(struct apple_pcie_priv *pcie, ofnode np)
 		return ret;
 
 	port = devm_kzalloc(pcie->dev, sizeof(*port), GFP_KERNEL);
-	if (!port)
-		return -ENOMEM;
+	if (!port) {
+		ret = -ENOMEM;
+		goto err_free_gpio;
+	}
 
 	ret = ofnode_read_pci_addr(np, FDT_PCI_SPACE_CONFIG, "reg",
 				   &pci_addr, NULL);
 	if (ret)
-		return ret;
+		goto err_free_port;
 
 	/* Use the first reg entry to work out the port index */
 	port->idx = PCI_DEV(pci_addr.phys_hi);
@@ -275,8 +293,10 @@ static int apple_pcie_setup_port(struct apple_pcie_priv *pcie, ofnode np)
 	addr = dev_read_addr_name(pcie->dev, name);
 	if (addr == FDT_ADDR_T_NONE)
 		addr = dev_read_addr_index(pcie->dev, port->idx + 2);
-	if (addr == FDT_ADDR_T_NONE)
-		return -EINVAL;
+	if (addr == FDT_ADDR_T_NONE) {
+		ret = -EINVAL;
+		goto err_free_port;
+	}
 	port->base = map_sysmem(addr, 0);
 
 	snprintf(name, sizeof(name), "phy%d", port->idx);
@@ -293,7 +313,7 @@ static int apple_pcie_setup_port(struct apple_pcie_priv *pcie, ofnode np)
 
 	ret = apple_pcie_setup_refclk(pcie, port);
 	if (ret < 0)
-		return ret;
+		goto err_free_port;
 
 	/* The minimal Tperst-clk value is 100us (PCIe CEM r5.0, 2.9.2) */
 	udelay(100);
@@ -309,7 +329,7 @@ static int apple_pcie_setup_port(struct apple_pcie_priv *pcie, ofnode np)
 				       stat & PORT_STATUS_READY, 100, 250000);
 	if (ret < 0) {
 		dev_err(pcie->dev, "port %d ready wait timeout\n", port->idx);
-		return ret;
+		goto err_free_port;
 	}
 
 	list_add_tail(&port->entry, &pcie->ports);
@@ -330,6 +350,12 @@ static int apple_pcie_setup_port(struct apple_pcie_priv *pcie, ofnode np)
 	rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
 
 	return 0;
+
+err_free_port:
+	devm_kfree(pcie->dev, port);
+err_free_gpio:
+	gpio_free_list_nodev(&reset, 1);
+	return ret;
 }
 
 static int apple_pcie_probe(struct udevice *dev)
@@ -377,6 +403,7 @@ static int apple_pcie_probe(struct udevice *dev)
 		if (ret) {
 			dev_err(pcie->dev, "Port %d setup fail: %d\n",
 				PCI_DEV(pci_addr.phys_hi), ret);
+			apple_pcie_free_ports(pcie);
 			return ret;
 		}
 	}
@@ -387,12 +414,8 @@ static int apple_pcie_probe(struct udevice *dev)
 static int apple_pcie_remove(struct udevice *dev)
 {
 	struct apple_pcie_priv *pcie = dev_get_priv(dev);
-	struct apple_pcie_port *port, *tmp;
 
-	list_for_each_entry_safe(port, tmp, &pcie->ports, entry) {
-		gpio_free_list_nodev(&port->reset, 1);
-		free(port);
-	}
+	apple_pcie_free_ports(pcie);
 
 	return 0;
 }

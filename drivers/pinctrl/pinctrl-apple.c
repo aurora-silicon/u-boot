@@ -7,6 +7,7 @@
 #include <dm/device-internal.h>
 #include <dm/pinctrl.h>
 #include <dt-bindings/pinctrl/apple.h>
+#include <limits.h>
 #include <asm/io.h>
 #include <asm-generic/gpio.h>
 #include <linux/bitfield.h>
@@ -123,7 +124,7 @@ static const char *apple_pinctrl_get_pin_name(struct udevice *dev,
 {
 	static char pin_name[PINNAME_SIZE];
 
-	snprintf(pin_name, PINNAME_SIZE, "pin%d", selector);
+	snprintf(pin_name, PINNAME_SIZE, "pin%u", selector);
 	return pin_name;
 }
 
@@ -132,10 +133,15 @@ static int apple_pinctrl_get_pin_muxing(struct udevice *dev, unsigned selector,
 {
 	struct apple_pinctrl_priv *priv = dev_get_priv(dev);
 
+	if (priv->pin_count <= 0 || selector >= (unsigned int)priv->pin_count)
+		return -EINVAL;
+	if (!buf || size <= 0)
+		return -EINVAL;
+
 	if (readl(priv->base + REG_GPIO(selector)) & REG_GPIO_PERIPH)
-		strncpy(buf, "periph", size);
+		snprintf(buf, size, "periph");
 	else
-		strncpy(buf, "gpio", size);
+		snprintf(buf, size, "gpio");
 	return 0;
 }
 
@@ -144,8 +150,13 @@ static int apple_pinctrl_pinmux_set(struct udevice *dev, unsigned pin_selector,
 {
 	struct apple_pinctrl_priv *priv = dev_get_priv(dev);
 
+	if (priv->pin_count <= 0 || pin_selector >= (unsigned int)priv->pin_count)
+		return -EINVAL;
+	if (func_selector > FIELD_MAX(REG_GPIO_PERIPH))
+		return -EINVAL;
+
 	apple_pinctrl_config_pin(priv, pin_selector,
-				 REG_GPIO_DATA | REG_GPIO_MODE,
+				 REG_GPIO_DATA | REG_GPIO_PERIPH | REG_GPIO_MODE,
 				 FIELD_PREP(REG_GPIO_PERIPH, func_selector) |
 				 REG_GPIO_INPUT_ENABLE);
 	return 0;
@@ -159,7 +170,7 @@ static int apple_pinctrl_pinmux_property_set(struct udevice *dev,
 	int ret;
 
 	ret = apple_pinctrl_pinmux_set(dev, pin_selector, func_selector);
-	return ret ? ret : pin_selector;
+	return ret ? ret : (int)pin_selector;
 }
 
 static int apple_pinctrl_probe(struct udevice *dev)
@@ -167,17 +178,23 @@ static int apple_pinctrl_probe(struct udevice *dev)
 	struct apple_pinctrl_priv *priv = dev_get_priv(dev);
 	struct ofnode_phandle_args args;
 	struct udevice *child;
+	int ret;
 
 	priv->base = dev_read_addr_ptr(dev);
 	if (!priv->base)
 		return -EINVAL;
 
 	if (!dev_read_phandle_with_args(dev, "gpio-ranges",
-					NULL, 3, 0, &args))
+					NULL, 3, 0, &args)) {
+		if (args.args_count < 3 || args.args[2] > INT_MAX)
+			return -EINVAL;
 		priv->pin_count = args.args[2];
+	}
 
-	device_bind(dev, &apple_gpio_driver, "apple_gpio", NULL,
-		    dev_ofnode(dev), &child);
+	ret = device_bind(dev, &apple_gpio_driver, "apple_gpio", NULL,
+			  dev_ofnode(dev), &child);
+	if (ret)
+		return ret;
 
 	return 0;
 }

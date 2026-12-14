@@ -190,11 +190,17 @@ efi_dt_fixup(struct efi_dt_fixup_protocol *this, void *dtb,
 			ret = EFI_INVALID_PARAMETER;
 			goto out;
 		}
+		if (IS_ENABLED(CONFIG_EFI_AURORA_MEASURE)) {
+			efi_aurora_reserve_room(dtb, *buffer_size);
+			efi_aurora_flush(dtb);
+		}
 	}
 	if (flags & EFI_DT_RESERVE_MEMORY)
 		efi_carve_out_dt_rsv(dtb);
 
 	if (flags & EFI_DT_INSTALL_TABLE) {
+		if (IS_ENABLED(CONFIG_EFI_AURORA_MEASURE))
+			efi_aurora_flush(dtb);
 		ret = efi_install_configuration_table(&efi_guid_fdt, dtb);
 		if (ret != EFI_SUCCESS) {
 			log_err("failed to install device tree\n");

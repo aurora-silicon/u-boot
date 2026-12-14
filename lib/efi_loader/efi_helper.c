@@ -612,17 +612,8 @@ efi_status_t efi_install_fdt(void *fdt)
 	 * boot record a fixed room back (copy_fdt() allocated
 	 * CONFIG_SYS_FDT_PAD), for the images loaded before and after this.
 	 */
-	if (IS_ENABLED(CONFIG_EFI_AURORA_MEASURE)) {
-		/* what fdt_shrink_to_minimum() will ask for (page aligned copy) */
-		ulong want = ALIGN(fdt_off_dt_strings(fdt) +
-				   fdt_size_dt_strings(fdt) +
-				   5 * sizeof(struct fdt_reserve_entry) +
-				   EFI_AURORA_FDT_ROOM, EFI_PAGE_SIZE);
-
-		if (want > efi_fdt_alloc_size ||
-		    fdt_shrink_to_minimum(fdt, EFI_AURORA_FDT_ROOM) < 0)
-			log_warning("aurora: no room for the boot record\n");
-	}
+	if (IS_ENABLED(CONFIG_EFI_AURORA_MEASURE))
+		efi_aurora_reserve_room(fdt, efi_fdt_alloc_size);
 
 	/*
 	 * Hand the boot timings to the payload, as bootm does.  The last

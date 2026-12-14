@@ -1697,6 +1697,23 @@ static ofnode apple_retained_mtp(void)
 	return ofnode_null();
 }
 
+/* The HID transport names its helper even when there is no keyboard alias. */
+ofnode apple_mtp_input(ofnode helper)
+{
+	ofnode hid, kbd;
+
+	ofnode_for_each_compatible_node(hid, "apple,dockchannel-hid") {
+		if (!ofnode_is_enabled(hid) ||
+		    !ofnode_is_enabled(ofnode_get_parent(hid)) ||
+		    !ofnode_equal(ofnode_parse_phandle(hid, "apple,helper-cpu", 0), helper))
+			continue;
+		kbd = ofnode_find_subnode(hid, "keyboard");
+		if (ofnode_valid(kbd) && ofnode_is_enabled(kbd))
+			return hid;
+	}
+	return ofnode_null();
+}
+
 /* Prepare the live helper before the keyboard console consumes discovery. */
 static int j713_prepare_input(ofnode node)
 {
@@ -1708,12 +1725,7 @@ static int j713_prepare_input(ofnode node)
 
 	if (!ofnode_valid(node))
 		return -ENODEV;
-	ret = uclass_get_device_by_ofnode(UCLASS_MISC, node, &helper);
-	if (ret) {
-		printf("MTP: failed to initialize input helper (%d)\n", ret);
-		return ret;
-	}
-	input = ofnode_get_parent(ofnode_get_aliases_node("keyboard"));
+	input = apple_mtp_input(node);
 	if (!ofnode_valid(input))
 		return -ENODEV;
 	index = ofnode_stringlist_search(input, "reg-names", "data");
@@ -1722,6 +1734,12 @@ static int j713_prepare_input(ofnode node)
 	data = ofnode_get_addr_index(input, index);
 	if (data == FDT_ADDR_T_NONE)
 		return -EINVAL;
+
+	ret = uclass_get_device_by_ofnode(UCLASS_MISC, node, &helper);
+	if (ret) {
+		printf("MTP: failed to initialize input helper (%d)\n", ret);
+		return ret;
+	}
 
 	/* AP power ON can precede IOReport/buffer requests. Finish those
 	 * startup exchanges before Linux inherits a mailbox it will not poll.
@@ -1788,11 +1806,10 @@ int board_late_init(void)
 			printf("MTP: input unavailable (%d); continuing boot\n", ret);
 	} else if (of_machine_is_compatible("apple,t6040") ||
 		   of_machine_is_compatible("apple,t6041") ||
-		   of_machine_is_compatible("apple,t6050") ||
 		   of_machine_is_compatible("apple,t8152")) {
 		/*
 		 * No retained handoff: desktops without an enabled MTP, and
-		 * T6050/T8152 whose MTP stays with Linux.
+		 * T8152 whose MTP stays with Linux.
 		 */
 		start_keyboard = false;
 	}

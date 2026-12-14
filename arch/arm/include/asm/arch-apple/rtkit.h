@@ -45,6 +45,7 @@ bool apple_rtkit_helper_input_prepared(struct udevice *dev);
 bool apple_rtkit_helper_input_retained(struct udevice *dev);
 void apple_rtkit_helper_input_failed(struct udevice *dev);
 
+ofnode apple_mtp_input(ofnode helper);
 bool apple_rtkit_helper_allowed(ofnode node);
 #if IS_ENABLED(CONFIG_APPLE_MTP_KEYB)
 bool apple_rtkit_helper_keeps_running(ofnode node);

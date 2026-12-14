@@ -56,10 +56,12 @@ static int apple_mbox_send(struct mbox_chan *chan, const void *data)
 	struct apple_mbox_priv *priv = dev_get_priv(chan->dev);
 	const struct apple_mbox_msg *msg = data;
 	u32 stat;
+	int ret;
+
+	if (!msg)
+		return -EINVAL;
 
 	if (priv->counted_fifo) {
-		int ret;
-
 		ret = readl_poll_sleep_timeout(priv->base + REG_FIFO_STAT, stat,
 					       stat & REG_FIFO_STAT_TX_FREE, 1,
 					       APPLE_MBOX_TX_TIMEOUT_US);
@@ -85,22 +87,29 @@ static int apple_mbox_send(struct mbox_chan *chan, const void *data)
 		return 0;
 	}
 
+	/*
+	 * Wait for room in the A2I FIFO before writing, but not forever: a
+	 * coprocessor that has stopped taking messages must neither be
+	 * overwritten while full nor hang its caller.
+	 */
+	ret = readl_poll_sleep_timeout(priv->base + REG_A2I_STAT, stat,
+				       !(stat & REG_A2I_STAT_FULL), 1,
+				       APPLE_MBOX_TX_TIMEOUT_US);
+	if (ret)
+		return ret;
+
 	writeq(msg->msg0, priv->base + REG_A2I_MSG0);
 	writeq(msg->msg1, priv->base + REG_A2I_MSG1);
-
-	/*
-	 * Wait for room for the next message, but not forever: a coprocessor
-	 * that has stopped taking messages must not hang its caller.
-	 */
-	return readl_poll_sleep_timeout(priv->base + REG_A2I_STAT, stat,
-					!(stat & REG_A2I_STAT_FULL), 1,
-					APPLE_MBOX_TX_TIMEOUT_US);
+	return 0;
 }
 
 static int apple_mbox_recv(struct mbox_chan *chan, void *data)
 {
 	struct apple_mbox_priv *priv = dev_get_priv(chan->dev);
 	struct apple_mbox_msg *msg = data;
+
+	if (!msg)
+		return -EINVAL;
 
 	if (priv->counted_fifo) {
 		if (!(readl(priv->base + REG_FIFO_STAT) & REG_FIFO_STAT_RX_COUNT))
@@ -133,7 +142,7 @@ static int apple_mbox_recv(struct mbox_chan *chan, void *data)
 	return 0;
 }
 
-struct mbox_ops apple_mbox_ops = {
+static const struct mbox_ops apple_mbox_ops = {
 	.of_xlate = apple_mbox_of_xlate,
 	.send = apple_mbox_send,
 	.recv = apple_mbox_recv,
@@ -142,12 +151,16 @@ struct mbox_ops apple_mbox_ops = {
 static int apple_mbox_probe(struct udevice *dev)
 {
 	struct apple_mbox_priv *priv = dev_get_priv(dev);
-
-	priv->base = dev_read_addr_ptr(dev);
-	if (!priv->base)
-		return -EINVAL;
+	fdt_size_t size, min_size;
 
 	priv->counted_fifo = dev_get_driver_data(dev) != 0;
+	min_size = priv->counted_fifo ? (REG_FIFO_STAT + sizeof(u32)) :
+					(REG_I2A_MSG1 + sizeof(u64));
+
+	priv->base = dev_read_addr_size_index_ptr(dev, 0, &size);
+	if (!priv->base || ((uintptr_t)priv->base & (sizeof(u64) - 1)) ||
+	    size < min_size)
+		return -EINVAL;
 
 	return 0;
 }

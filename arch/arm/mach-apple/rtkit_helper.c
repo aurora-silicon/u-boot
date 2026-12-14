@@ -269,13 +269,26 @@ static bool apple_mtp_halted_for_os(void)
 					"/arm-io/mtp") >= 0;
 }
 
+/*
+ * Driver model enables the IOMMU before calling a driver's probe. Refuse
+ * both bindings before either device can reprogram an OS-owned DART.
+ * The original live-inventory helpers can pass their first session and
+ * all its buffers to the OS without restarting the firmware.
+ */
+static bool rtkit_helper_os_owned(ofnode node)
+{
+	return apple_rtkit_helper_keeps_running(node) &&
+	       !ofnode_device_is_compatible(node, "apple,t8112-mtp") &&
+	       !ofnode_device_is_compatible(node, "apple,t8122-mtp");
+}
+
 /* Both the helper and the keyboard check this before binding. */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
 	bool dram = rtkit_helper_dram_capable(node);
 	struct ofnode_phandle_args args;
 
-	if (dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+	if ((dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) || rtkit_helper_os_owned(node))
 		return false;
 	if (!ofnode_device_is_compatible(node, "apple,mtp"))
 		return true;

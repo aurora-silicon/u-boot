@@ -416,21 +416,6 @@ static bool apple_mtp_kbd_t8142(struct udevice *dev)
 					   "apple,t8142-mtp");
 }
 
-/*
- * Never restart firmware owned by the OS. The original live-inventory
- * helpers can be used without a restart: the helper driver publishes all
- * four buffers and leaves their DART stream running. Other helpers with
- * the same keep-running requirement may already belong to the OS.
- */
-static bool apple_mtp_kbd_os_owned(struct udevice *dev)
-{
-	ofnode helper = ofnode_parse_phandle(dev_ofnode(dev), "apple,helper-cpu", 0);
-
-	return ofnode_valid(helper) && apple_rtkit_helper_keeps_running(helper) &&
-	       !ofnode_device_is_compatible(helper, "apple,t8112-mtp") &&
-	       !ofnode_device_is_compatible(helper, "apple,t8122-mtp");
-}
-
 /* Whether the keyboard's helper goes to the OS in the retained form. */
 static bool apple_mtp_kbd_retained(struct udevice *dev)
 {
@@ -486,8 +471,7 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	 * crashes on restart if U-Boot starts and stops the helper.
 	 * Retained helpers stay running during discovery replay.
 	 */
-	if (apple_mtp_kbd_t8142(dev) || apple_mtp_kbd_os_owned(dev) ||
-	    of_machine_is_compatible("apple,t6020"))
+	if (apple_mtp_kbd_t8142(dev) || of_machine_is_compatible("apple,t6020"))
 		return -ENODEV;
 	priv->j713 = apple_mtp_kbd_retained(dev);
 	if (priv->j713) {

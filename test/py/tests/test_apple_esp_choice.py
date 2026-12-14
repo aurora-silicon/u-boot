@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 HARNESS = r'''
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@ static struct { int uclass_id, devnum, part; } efi_system_partition;
  * L = EFI/BOOT/BOOTAA64.EFI, V = vendorfw/firmware.cpio. */
 static int nparts;
 static char *pid[16], *pflags[16];
-static const char *named;
+static const char *named, *legacy;
 static int cur;
 static struct udevice nvme = { .driver = DM_DRIVER_GET(apple_nvme) };
 static struct blk_desc disk = { .bdev = &nvme };
@@ -45,7 +46,17 @@ static bool of_machine_is_compatible(const char *s) { return false; }
 static ofnode ofnode_path(const char *s) { return 1; }
 static bool ofnode_valid(ofnode n) { return n; }
 static const char *ofnode_get_property(ofnode n, const char *s, int *len)
-{ return named; }
+{
+	const char *value = NULL;
+
+	if (!strcmp(s, "aurora,efi-system-partition"))
+		value = named;
+	else if (!strcmp(s, "asahi,efi-system-partition"))
+		value = legacy;
+	if (len)
+		*len = value ? strlen(value) + 1 : 0;
+	return value;
+}
 static void nvme_scan_namespace(void) {}
 static struct blk_desc *blk_get_devnum_by_uclass_id(int id, int devnum)
 { return devnum ? NULL : &disk; }
@@ -83,6 +94,11 @@ int main(int argc, char **argv)
 		nvme.driver = DM_DRIVER_GET(other_nvme);
 		argc--;
 		argv++;
+	}
+	if (!strcmp(argv[1], "--legacy")) {
+		legacy = argv[2];
+		argc -= 2;
+		argv += 2;
 	}
 	named = strcmp(argv[1], "-") ? argv[1] : NULL;
 	for (nparts = 0; nparts + 2 < argc; nparts++) {
@@ -156,6 +172,10 @@ def esp_binary(tmp_path_factory):
     source = (repo / 'arch/arm/mach-apple/board.c').read_text()
     start = source.index('#define ASAHI_EFI_LOADER')
     production = source[start:source.index('const char *env_fat_get_intf(void)', start)]
+    # Compile the same UUID validator as the extracted /chosen reader.
+    lib = (repo / 'lib/uuid.c').read_text()
+    start = lib.index('int uuid_str_valid(')
+    production = lib[start:lib.index('\n}', start) + 2] + '\n' + production
     tmp = tmp_path_factory.mktemp('apple-esp')
     c = tmp / 'apple-esp.c'
     c.write_text(HARNESS.replace('@PRODUCTION@', production))
@@ -185,3 +205,18 @@ def test_non_apple_nvme_is_ignored(esp_binary):
     out = subprocess.run([str(esp_binary), '--other-nvme', OS_A, f'{OS_A}:ERLV'],
                          check=True, capture_output=True, text=True).stdout
     assert out.strip() == 'RESULT devpart=- moved=0 uuid=-'
+
+
+@pytest.mark.parametrize('aurora,legacy,expected', [
+    (OS_B, OS_A, '0:2'),
+    (GONE, OS_B, '0:2'),
+    ('-', OS_B, '0:2'),
+    ('bad', OS_B, '0:2'),
+    ('z' + OS_A[1:], OS_B, '0:2'),
+])
+def test_chosen_esp_precedence(esp_binary, aurora, legacy, expected):
+    out = subprocess.run([str(esp_binary), '--legacy', legacy, aurora,
+                          f'{aurora if aurora.startswith("z") else OS_A}:ERLV',
+                          f'{OS_B}:ERLV'], check=True,
+                         capture_output=True, text=True).stdout
+    assert out.splitlines()[-1] == f'RESULT devpart={expected} moved=0 uuid=-', out

@@ -121,6 +121,8 @@ int apple_rtkit_get_buffers(struct apple_rtkit *rtk,
 
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
+	if (!rtk)
+		return;
 	if (rtk->shmem_destroy) {
 		if (rtk->syslog_buffer.buffer)
 			rtk->shmem_destroy(rtk->cookie, &rtk->syslog_buffer);
@@ -393,6 +395,7 @@ int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *rtk, u32 system_eps)
 	int msgtype;
 	u64 reply;
 	u32 bitmap, base;
+	u32 seen_bases = 0;
 	int i, ret;
 
 	/*
@@ -425,6 +428,11 @@ int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *rtk, u32 system_eps)
 
 	min_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MINVER, msg.msg0);
 	max_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MAXVER, msg.msg0);
+	if (min_ver > max_ver) {
+		printf("%s: invalid firmware version range %d..%d\n",
+		       __func__, min_ver, max_ver);
+		return -EINVAL;
+	}
 	want_ver = min(APPLE_RTKIT_MAX_SUPPORTED_VERSION, max_ver);
 
 	if (min_ver > APPLE_RTKIT_MAX_SUPPORTED_VERSION) {
@@ -467,9 +475,20 @@ wait_epmap:
 
 	bitmap = FIELD_GET(APPLE_RTKIT_MGMT_EPMAP_BITMAP, msg.msg0);
 	base = FIELD_GET(APPLE_RTKIT_MGMT_EPMAP_BASE, msg.msg0);
+	if (base >= 8 || (seen_bases & BIT(base))) {
+		printf("%s: duplicate or invalid endpoint map base %u\n",
+		       __func__, base);
+		return -EPROTO;
+	}
+	seen_bases |= BIT(base);
 	for (i = 0; i < 32; i++) {
-		if (bitmap & (1U << i))
+		if (bitmap & (1U << i)) {
+			if (nendpoints >= ARRAY_SIZE(endpoints)) {
+				printf("%s: endpoint map overflow\n", __func__);
+				return -EPROTO;
+			}
 			endpoints[nendpoints++] = base * 32 + i;
+		}
 	}
 
 	/* Ack endpoint map. */

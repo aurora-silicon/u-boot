@@ -94,7 +94,8 @@ static bool rtkit_helper_inventory_handoff(struct udevice *dev)
 static bool rtkit_helper_dram_capable(ofnode node)
 {
 	return ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
-	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
+	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
 }
 
 static bool rtkit_helper_uses_dram(struct udevice *dev)
@@ -113,7 +114,8 @@ bool apple_rtkit_helper_retained(ofnode node)
 {
 	return (of_machine_is_compatible("apple,j713") &&
 		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
-	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
+	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
 }
 
 static bool rtkit_helper_j713_handoff(struct udevice *dev)
@@ -286,7 +288,9 @@ static bool rtkit_helper_os_owned(ofnode node)
 bool apple_rtkit_helper_allowed(ofnode node)
 {
 	bool dram = rtkit_helper_dram_capable(node);
-	struct ofnode_phandle_args args;
+	bool retained = apple_rtkit_helper_retained(node);
+	struct ofnode_phandle_args args, next;
+	int count, i;
 
 	if ((dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) || rtkit_helper_os_owned(node))
 		return false;
@@ -294,12 +298,30 @@ bool apple_rtkit_helper_allowed(ofnode node)
 		return true;
 
 	/* Starting a second epoch can lose Linux input until the next boot. */
-	if (apple_mtp_halted_for_os() ||
-	    ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0) != 1 ||
-	    ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
+	if (apple_mtp_halted_for_os())
+		return false;
+	count = ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0);
+	if (count < 1 || (count > 1 && !(retained && dram)))
+		return false;
+	if (ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
 	    (args.args_count != 1 && args.args_count != 5) ||
 	    !ofnode_is_enabled(args.node))
 		return false;
+
+	if (count > 1) {
+		if (args.args_count != 1)
+			return false;
+		/* Every stream must share one enabled DART left in bypass. */
+		for (i = 1; i < count; i++) {
+			if (ofnode_parse_phandle_with_args(node, "iommus",
+							   "#iommu-cells", 0, i,
+							   &next) ||
+			    next.args_count != 1 ||
+			    !ofnode_equal(next.node, args.node))
+				return false;
+		}
+		return true;
+	}
 
 	/*
 	 * A single specifier need not mean stream 1. The generic live
@@ -333,10 +355,10 @@ static int rtkit_helper_probe(struct udevice *dev)
 		rtkit_helper_read_dma_window(dev);
 
 	/* Checked before the start: this firmware cannot be started twice. */
-	if (device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
+	if (rtkit_helper_j713_handoff(dev)) {
 		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
 		if (ret) {
-			printf("T6041: MTP DART bypass unavailable (%d)\n", ret);
+			printf("MTP: DART bypass unavailable (%d)\n", ret);
 			return ret;
 		}
 	}

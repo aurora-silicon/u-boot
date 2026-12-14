@@ -475,6 +475,7 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
     cap = text.index('static bool rtkit_helper_dram_capable(')
+    ret_fn = text.index('bool apple_rtkit_helper_retained(')
     start = text.index('bool apple_rtkit_helper_allowed(')
     end = text.index('\n}', start) + 2
     unit = r'''
@@ -484,10 +485,12 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
 typedef int ofnode;
 struct ofnode_phandle_args { int node, args_count; unsigned int args[5]; };
 static bool enabled, halted, disabled, owned;
-static int streams = 1, cells = 1, sid = 1, error;
+static int streams = 1, cells = 1, sid = 1, second_node = 42, error;
 static bool rtkit_helper_os_owned(ofnode n) { (void)n; return owned; }
 static bool apple_mtp_halted_for_os(void) { return halted; }
+static bool of_machine_is_compatible(const char *c) { (void)c; return false; }
 static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
+static bool ofnode_equal(ofnode a, ofnode b) { return a == b; }
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
                                          const char *keys, int count) {
     assert(node && !strcmp(name, "iommus"));
@@ -497,10 +500,10 @@ static int ofnode_count_phandle_with_args(ofnode node, const char *name,
 static int ofnode_parse_phandle_with_args(ofnode n, const char *name,
                                           const char *keys, int count, int i,
                                           struct ofnode_phandle_args *args) {
-    assert(ofnode_count_phandle_with_args(n, name, keys, count) == 1 && !i);
-    args->node = 42;
+    assert(i >= 0 && i < ofnode_count_phandle_with_args(n, name, keys, count));
+    args->node = i ? second_node : 42;
     args->args_count = cells;
-    args->args[0] = sid;
+    args->args[0] = i ? (unsigned int)i : (unsigned int)sid;
     return error;
 }
 #define CONFIG_APPLE_MTP_KEYB 1
@@ -509,21 +512,35 @@ static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
     if (!strcmp(compat, "apple,mtp"))
         return node != 0;
     return (node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4")) ||
-           (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4"));
+           (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4")) ||
+           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4"));
 }
-''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[start:end] + r'''
+''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[ret_fn:text.index('\n}', ret_fn) + 2] + '\n' + text[start:end] + r'''
 int main(void) {
     assert(!apple_rtkit_helper_allowed(1));
     assert(!apple_rtkit_helper_allowed(3));
+    assert(!apple_rtkit_helper_allowed(4));
     enabled = true;
     assert(apple_rtkit_helper_allowed(0));
     for (streams = -1; streams <= 2; streams++)
         assert(apple_rtkit_helper_allowed(2) == (streams == 1));
+    /* Retained multi-stream helpers on one DART (e.g. T6050) are allowed. */
+    streams = 2;
+    sid = 0;
+    assert(apple_rtkit_helper_allowed(4));
+    assert(!apple_rtkit_helper_allowed(3));
+    second_node = 99;
+    assert(!apple_rtkit_helper_allowed(4));
+    second_node = 42;
+    cells = 5;
+    assert(!apple_rtkit_helper_allowed(4));
+    cells = 1;
     streams = 1;
     sid = 0;
     assert(!apple_rtkit_helper_allowed(2));
     assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(3));
+    assert(apple_rtkit_helper_allowed(4));
     sid = 2;
     assert(!apple_rtkit_helper_allowed(2));
     sid = 1;
@@ -579,6 +596,8 @@ static const struct row rows[] = {
     { "apple,j616s", "apple,t6041-rtk-helper-asc4", true, true },
     { "apple,j614c", "apple,t6041-rtk-helper-asc4", true, true },
     { "apple,j616c", "apple,t6041-rtk-helper-asc4", true, true },
+    { "apple,k114s", "apple,t6050-rtk-helper-asc4", true, true },
+    { "apple,j775c", "apple,t6050-rtk-helper-asc4", false, true },
     /* Desktops: the node is there, disabled. */
     { "apple,j773s", "apple,t6041-rtk-helper-asc4", false, true },
     { "apple,j575c", "apple,t6041-rtk-helper-asc4", false, true },

@@ -37,6 +37,7 @@
 
 #define DART_T8110_PARAMS4		0x000c
 #define  DART_T8110_PARAMS4_NSID_MASK		(0x1ff << 0)
+#define  DART_T8110_MAX_STREAMS			256
 #define DART_T8110_TLB_CMD		0x0080
 #define  DART_T8110_TLB_CMD_BUSY		BIT(31)
 #define  DART_T8110_TLB_CMD_OP		GENMASK(10, 8)
@@ -152,13 +153,20 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	struct apple_dart_priv *priv = dev_get_priv(dev);
 	phys_addr_t paddr, dva;
 	phys_size_t psize, off;
-	int i, idx, ret;
+	size_t i, idx, npages;
+	int ret;
 
 	if (priv->bypass)
 		return (phys_addr_t)addr;
 
+	if (!priv->l2 || !size)
+		return IOMMU_DMA_MAPPING_ERROR;
+
 	paddr = ALIGN_DOWN((phys_addr_t)addr, DART_PAGE_SIZE);
 	off = (phys_addr_t)addr - paddr;
+	if (off >= priv->dvaend - priv->dvabase ||
+	    size > priv->dvaend - priv->dvabase - off)
+		return IOMMU_DMA_MAPPING_ERROR;
 	psize = ALIGN(size + off, DART_PAGE_SIZE);
 
 	dva = io_lmb_alloc(&priv->io_lmb, psize, DART_PAGE_SIZE);
@@ -167,21 +175,28 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 			(unsigned long long)psize);
 		return IOMMU_DMA_MAPPING_ERROR;
 	}
+	if ((dva & DART_PAGE_MASK) || dva < priv->dvabase ||
+	    dva >= priv->dvaend || psize > priv->dvaend - dva) {
+		dev_err(dev, "DVA allocation %#llx+%#llx out of bounds\n",
+			(unsigned long long)dva, (unsigned long long)psize);
+		return IOMMU_DMA_MAPPING_ERROR;
+	}
 
 	idx = dva / DART_PAGE_SIZE;
-	for (i = 0; i < psize / DART_PAGE_SIZE; i++) {
+	npages = psize / DART_PAGE_SIZE;
+	for (i = 0; i < npages; i++) {
 		priv->l2[idx + i] = (paddr  >> priv->shift) | DART_L2_VALID |
 			DART_L2_START(0LL) | DART_L2_END(~0LL);
 		paddr += DART_PAGE_SIZE;
 	}
 	flush_dcache_range((unsigned long)&priv->l2[idx],
-			   (unsigned long)&priv->l2[idx + i]);
+			   (unsigned long)&priv->l2[idx + npages]);
 	ret = priv->flush_tlb(priv);
 	if (ret) {
-		for (i = 0; i < psize / DART_PAGE_SIZE; i++)
+		for (i = 0; i < npages; i++)
 			priv->l2[idx + i] = DART_L2_INVAL;
 		flush_dcache_range((unsigned long)&priv->l2[idx],
-				   (unsigned long)&priv->l2[idx + i]);
+				   (unsigned long)&priv->l2[idx + npages]);
 		/* Keep DVA reserved so a stale TLB entry cannot be reused. */
 		return IOMMU_DMA_MAPPING_ERROR;
 	}
@@ -193,21 +208,29 @@ static void apple_dart_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 {
 	struct apple_dart_priv *priv = dev_get_priv(dev);
 	phys_addr_t dva;
-	phys_size_t psize;
-	int i, idx;
+	phys_size_t psize, off;
+	size_t i, idx, npages;
 
-	if (priv->bypass || iommu_dma_mapping_error(addr))
+	if (priv->bypass || iommu_dma_mapping_error(addr) || !priv->l2 || !size)
 		return;
 
+	if (addr < priv->dvabase || addr >= priv->dvaend ||
+	    size > priv->dvaend - addr) {
+		dev_err(dev, "Refusing out-of-range DVA unmap %#llx+%#zx\n",
+			(unsigned long long)addr, size);
+		return;
+	}
+
 	dva = ALIGN_DOWN(addr, DART_PAGE_SIZE);
-	psize = size + (addr - dva);
-	psize = ALIGN(psize, DART_PAGE_SIZE);
+	off = addr - dva;
+	psize = ALIGN(size + off, DART_PAGE_SIZE);
 
 	idx = dva / DART_PAGE_SIZE;
-	for (i = 0; i < psize / DART_PAGE_SIZE; i++)
+	npages = psize / DART_PAGE_SIZE;
+	for (i = 0; i < npages; i++)
 		priv->l2[idx + i] = DART_L2_INVAL;
 	flush_dcache_range((unsigned long)&priv->l2[idx],
-			   (unsigned long)&priv->l2[idx + i]);
+			   (unsigned long)&priv->l2[idx + npages]);
 	if (priv->flush_tlb(priv))
 		/* Keep DVA reserved if TLB invalidation failed. */
 		return;
@@ -248,6 +271,11 @@ static int apple_dart_probe(struct udevice *dev)
 
 		params4 = readl(priv->base + DART_T8110_PARAMS4);
 		priv->nsid = params4 & DART_T8110_PARAMS4_NSID_MASK;
+		if (!priv->nsid || priv->nsid > DART_T8110_MAX_STREAMS) {
+			dev_err(dev, "Invalid DART stream count %d\n",
+				priv->nsid);
+			return -EINVAL;
+		}
 		priv->nttbr = 1;
 		priv->sid_enable_base = DART_T8110_SID_ENABLE_BASE;
 		priv->tcr_base = DART_T8110_TCR_BASE;
@@ -282,8 +310,10 @@ static int apple_dart_probe(struct udevice *dev)
 		return ret;
 	ret = io_lmb_add(&priv->io_lmb, priv->dvabase,
 			 priv->dvaend - priv->dvabase);
-	if (ret)
+	if (ret) {
+		io_lmb_teardown(&priv->io_lmb);
 		return -EINVAL;
+	}
 
 	/* Disable translations. */
 	for (sid = 0; sid < priv->nsid; sid++)
@@ -313,21 +343,39 @@ static int apple_dart_probe(struct udevice *dev)
 	ntte = DIV_ROUND_UP(priv->dvaend, DART_PAGE_SIZE);
 	nl2 = DIV_ROUND_UP(ntte, DART_PAGE_SIZE / sizeof(u64));
 	nl1 = DIV_ROUND_UP(nl2, DART_PAGE_SIZE / sizeof(u64));
+	if (nl1 > priv->nttbr) {
+		dev_err(dev, "DART requires %d L1 tables (max %d)\n",
+			nl1, priv->nttbr);
+		io_lmb_teardown(&priv->io_lmb);
+		return -EINVAL;
+	}
 
-	priv->l2 = memalign(DART_PAGE_SIZE, nl2 * DART_PAGE_SIZE);
-	memset(priv->l2, 0, nl2 * DART_PAGE_SIZE);
+	priv->l2 = memalign(DART_PAGE_SIZE, (size_t)nl2 * DART_PAGE_SIZE);
+	if (!priv->l2) {
+		io_lmb_teardown(&priv->io_lmb);
+		return -ENOMEM;
+	}
+	memset(priv->l2, 0, (size_t)nl2 * DART_PAGE_SIZE);
 	flush_dcache_range((unsigned long)priv->l2,
-			   (unsigned long)priv->l2 + nl2 * DART_PAGE_SIZE);
+			   (unsigned long)priv->l2 +
+			   (size_t)nl2 * DART_PAGE_SIZE);
 
-	priv->l1 = memalign(DART_PAGE_SIZE, nl1 * DART_PAGE_SIZE);
-	memset(priv->l1, 0, nl1 * DART_PAGE_SIZE);
+	priv->l1 = memalign(DART_PAGE_SIZE, (size_t)nl1 * DART_PAGE_SIZE);
+	if (!priv->l1) {
+		free(priv->l2);
+		priv->l2 = NULL;
+		io_lmb_teardown(&priv->io_lmb);
+		return -ENOMEM;
+	}
+	memset(priv->l1, 0, (size_t)nl1 * DART_PAGE_SIZE);
 	l2 = (phys_addr_t)priv->l2;
 	for (i = 0; i < nl2; i++) {
 		priv->l1[i] = (l2 >> priv->shift) | DART_L1_TABLE;
 		l2 += DART_PAGE_SIZE;
 	}
 	flush_dcache_range((unsigned long)priv->l1,
-			   (unsigned long)priv->l1 + nl1 * DART_PAGE_SIZE);
+			   (unsigned long)priv->l1 +
+			   (size_t)nl1 * DART_PAGE_SIZE);
 
 	/* Install page tables. */
 	for (sid = 0; sid < priv->nsid; sid++) {
@@ -386,6 +434,11 @@ static int apple_dart_remove(struct udevice *dev)
 			writel(0, priv->base + DART_TTBR(priv, sid, i));
 	}
 	i = priv->flush_tlb(priv);
+
+	free(priv->l1);
+	free(priv->l2);
+	priv->l1 = NULL;
+	priv->l2 = NULL;
 
 	io_lmb_teardown(&priv->io_lmb);
 

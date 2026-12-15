@@ -1761,6 +1761,22 @@ static int j713_prepare_input(ofnode node)
 	return 0;
 }
 
+/* A disabled bus can still contain a matching HID child in the flat DT. */
+static bool apple_has_keyboard_transport(const char *compat)
+{
+	ofnode node, parent;
+
+	ofnode_for_each_compatible_node(node, compat) {
+		parent = node;
+		while (ofnode_valid(parent) && ofnode_is_enabled(parent))
+			parent = ofnode_get_parent(parent);
+		if (!ofnode_valid(parent))
+			return true;
+	}
+
+	return false;
+}
+
 /*
  * On a machine with a built-in keyboard, leave the USB-C ports to the OS.
  *
@@ -1776,13 +1792,11 @@ static int j713_prepare_input(ofnode node)
  */
 static void apple_typec_late_init(void)
 {
-	if (!ofnode_valid(ofnode_by_compatible(ofnode_null(),
-					       "apple,spi-hid-transport")) &&
-	    !ofnode_valid(ofnode_by_compatible(ofnode_null(),
-					       "apple,dockchannel-hid")))
+	if (strcmp(env_get("preboot") ?: "", "usb start"))
 		return;
 
-	if (!strcmp(env_get("preboot") ?: "", "usb start"))
+	if (apple_has_keyboard_transport("apple,spi-hid-transport") ||
+	    apple_has_keyboard_transport("apple,dockchannel-hid"))
 		env_set("preboot", "");
 }
 

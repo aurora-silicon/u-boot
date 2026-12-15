@@ -58,27 +58,31 @@ static int apple_reset_of_xlate(struct reset_ctl *reset_ctl,
 static int apple_reset_assert(struct reset_ctl *reset_ctl)
 {
 	struct apple_pmgr_priv *priv = dev_get_priv(reset_ctl->dev->parent);
+	int ret;
 
-	regmap_update_bits(priv->regmap, priv->offset,
-			   APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
-			   APPLE_PMGR_DEV_DISABLE);
-	regmap_update_bits(priv->regmap, priv->offset,
-			   APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
-			   APPLE_PMGR_RESET);
+	ret = regmap_update_bits(priv->regmap, priv->offset,
+				 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
+				 APPLE_PMGR_DEV_DISABLE);
+	if (ret)
+		return ret;
 
-	return 0;
+	return regmap_update_bits(priv->regmap, priv->offset,
+				  APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
+				  APPLE_PMGR_RESET);
 }
 
 static int apple_reset_deassert(struct reset_ctl *reset_ctl)
 {
 	struct apple_pmgr_priv *priv = dev_get_priv(reset_ctl->dev->parent);
+	int ret;
 
-	regmap_update_bits(priv->regmap, priv->offset,
-			   APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
-	regmap_update_bits(priv->regmap, priv->offset,
-			   APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
+	ret = regmap_update_bits(priv->regmap, priv->offset,
+				 APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
+	if (ret)
+		return ret;
 
-	return 0;
+	return regmap_update_bits(priv->regmap, priv->offset,
+				  APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
 }
 
 struct reset_ops apple_reset_ops = {
@@ -118,7 +122,7 @@ static int apple_pmgr_ps_set(struct power_domain *power_domain, u32 pstate)
 		return 0;
 
 	ret = regmap_update_bits(priv->regmap, priv->offset,
-				 APPLE_PMGR_PS_TARGET,
+				 APPLE_PMGR_FLAGS | APPLE_PMGR_PS_TARGET,
 				 FIELD_PREP(APPLE_PMGR_PS_TARGET, pstate));
 	if (ret)
 		return ret;
@@ -126,9 +130,12 @@ static int apple_pmgr_ps_set(struct power_domain *power_domain, u32 pstate)
 	ret = regmap_read_poll_timeout(priv->regmap, priv->offset, reg,
 				       (FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == pstate),
 				       1, APPLE_PMGR_PS_SET_TIMEOUT_MS);
-	if (ret)
+	if (ret == -ETIMEDOUT)
 		dev_err(power_domain->dev,
 			"power state %u timed out (register %#x)\n", pstate, reg);
+	else if (ret)
+		dev_err(power_domain->dev,
+			"power state %u poll failed (%d)\n", pstate, ret);
 	return ret;
 }
 
@@ -165,17 +172,17 @@ static int apple_pmgr_probe(struct udevice *dev)
 		return ret;
 
 	priv->regmap = syscon_get_regmap(dev->parent);
-	if (IS_ERR(priv->regmap))
-		return PTR_ERR(priv->regmap);
+	if (IS_ERR_OR_NULL(priv->regmap))
+		return priv->regmap ? PTR_ERR(priv->regmap) : -ENODEV;
 
 	ret = dev_read_u32(dev, "reg", &priv->offset);
 	if (ret < 0)
 		return ret;
+	if (priv->offset % sizeof(u32))
+		return -EINVAL;
 
-	device_bind(dev, &apple_reset_driver, "apple_reset", NULL,
-		    dev_ofnode(dev), &child);
-
-	return 0;
+	return device_bind(dev, &apple_reset_driver, "apple_reset", NULL,
+			   dev_ofnode(dev), &child);
 }
 
 struct power_domain_ops apple_pmgr_ops = {

@@ -5,9 +5,11 @@
 
 #include <clk.h>
 #include <dm.h>
+#include <limits.h>
 #include <wdt.h>
 #include <asm/io.h>
 #include <linux/delay.h>
+#include <linux/err.h>
 
 #define APPLE_WDT_CUR_TIME		0x10
 #define APPLE_WDT_BARK_TIME		0x14
@@ -32,6 +34,9 @@ static int apple_wdt_start(struct udevice *dev, u64 timeout_ms, ulong flags)
 {
 	struct apple_wdt_priv *priv = dev_get_priv(dev);
 	u64 timeout;
+
+	if (!priv->clk_rate || timeout_ms > U64_MAX / priv->clk_rate)
+		return -EINVAL;
 
 	timeout = (timeout_ms * priv->clk_rate) / 1000;
 	if (timeout > U32_MAX)
@@ -87,6 +92,7 @@ static int apple_wdt_probe(struct udevice *dev)
 {
 	struct apple_wdt_priv *priv = dev_get_priv(dev);
 	struct clk clk;
+	ulong rate;
 	int ret;
 
 	priv->base = dev_read_addr_ptr(dev);
@@ -101,7 +107,16 @@ static int apple_wdt_probe(struct udevice *dev)
 	if (ret)
 		return ret;
 
-	priv->clk_rate = clk_get_rate(&clk);
+	rate = clk_get_rate(&clk);
+	if (IS_ERR_VALUE(rate)) {
+		clk_disable(&clk);
+		return rate;
+	}
+	if (!rate) {
+		clk_disable(&clk);
+		return -EINVAL;
+	}
+	priv->clk_rate = rate;
 
 	return 0;
 }

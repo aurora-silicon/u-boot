@@ -10,8 +10,10 @@
 #include <dm.h>
 #include <errno.h>
 #include <fdtdec.h>
+#include <limits.h>
 #include <asm/global_data.h>
 #include <linux/compiler.h>
+#include <linux/err.h>
 #include <asm/io.h>
 #if !IS_ENABLED(CONFIG_ARCH_APPLE)
 #include <asm/arch/clk.h>
@@ -105,7 +107,12 @@ static void __maybe_unused s5p_serial_baud(struct s5p_uart *uart, u8 reg_width,
 {
 	u32 val;
 
-	val = uclk / baudrate;
+	if (baudrate <= 0)
+		return;
+
+	val = uclk / (uint)baudrate;
+	if (val < 16)
+		return;
 
 	writel(val / 16 - 1, &uart->ubrdiv);
 
@@ -124,17 +131,31 @@ int s5p_serial_setbrg(struct udevice *dev, int baudrate)
 	struct s5p_uart *const uart = plat->reg;
 	u32 uclk;
 
+	if (baudrate <= 0)
+		return -EINVAL;
+
 #if IS_ENABLED(CONFIG_CLK_EXYNOS) || IS_ENABLED(CONFIG_ARCH_APPLE)
 	struct clk clk;
+	ulong rate;
 	int ret;
 
 	ret = clk_get_by_index(dev, 1, &clk);
 	if (ret < 0)
 		return ret;
-	uclk = clk_get_rate(&clk);
+	rate = clk_get_rate(&clk);
+	if (IS_ERR_VALUE(rate))
+		return (int)rate;
+	if (!rate || rate > U32_MAX)
+		return -EINVAL;
+	uclk = (u32)rate;
 #else
 	uclk = get_uart_clk(plat->port_id);
+	if (!uclk)
+		return -EINVAL;
 #endif
+
+	if (uclk / (uint)baudrate < 16)
+		return -EINVAL;
 
 	s5p_serial_baud(uart, plat->reg_width, uclk, baudrate);
 
@@ -175,7 +196,8 @@ static int s5p_serial_getc(struct udevice *dev)
 	struct s5p_serial_plat *plat = dev_get_plat(dev);
 	struct s5p_uart *const uart = plat->reg;
 
-	if (!(readl(&uart->ufstat) & plat->rx_fifo_count_mask))
+	if (!(readl(&uart->ufstat) & (plat->rx_fifo_count_mask |
+				      plat->rx_fifo_full)))
 		return -EAGAIN;
 
 	serial_err_check(uart, 0);
@@ -194,9 +216,9 @@ static int s5p_serial_putc(struct udevice *dev, const char ch)
 		return -EAGAIN;
 
 	if (plat->reg_width == 4)
-		writel(ch, &uart->utxh);
+		writel((u8)ch, &uart->utxh);
 	else
-		writeb(ch, &uart->utxh);
+		writeb((u8)ch, &uart->utxh);
 	serial_err_check(uart, 1);
 
 	return 0;
@@ -209,9 +231,15 @@ static int s5p_serial_pending(struct udevice *dev, bool input)
 	uint32_t ufstat = readl(&uart->ufstat);
 
 	if (input) {
+		if (ufstat & plat->rx_fifo_full)
+			return (plat->rx_fifo_count_mask >>
+				plat->rx_fifo_count_shift) + 1;
 		return (ufstat & plat->rx_fifo_count_mask) >>
 			plat->rx_fifo_count_shift;
 	} else {
+		if (ufstat & plat->tx_fifo_full)
+			return (plat->tx_fifo_count_mask >>
+				plat->tx_fifo_count_shift) + 1;
 		return (ufstat & plat->tx_fifo_count_mask) >>
 			plat->tx_fifo_count_shift;
 	}
@@ -221,12 +249,16 @@ static int s5p_serial_of_to_plat(struct udevice *dev)
 {
 	struct s5p_serial_plat *plat = dev_get_plat(dev);
 	const ulong port_type = dev_get_driver_data(dev);
+	u32 reg_width;
 
 	plat->reg = dev_read_addr_ptr(dev);
 	if (!plat->reg)
 		return -EINVAL;
 
-	plat->reg_width = dev_read_u32_default(dev, "reg-io-width", 1);
+	reg_width = dev_read_u32_default(dev, "reg-io-width", 1);
+	if (reg_width != 1 && reg_width != 4)
+		return -EINVAL;
+	plat->reg_width = reg_width;
 	plat->port_id = dev_read_u8_default(dev, "id", dev_seq(dev));
 
 	if (port_type == PORT_S5L) {

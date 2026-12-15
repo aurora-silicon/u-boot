@@ -656,6 +656,7 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 	size_t wincerts_len;
 	struct pkcs7_message *msg = NULL;
 	struct efi_signature_store *db = NULL, *dbx = NULL;
+	struct efi_sig_data *match = NULL, *authority = NULL;
 	void *new_efi = NULL;
 	u8 *auth, *wincerts_end;
 	u64 new_efi_size = efi_size;
@@ -793,7 +794,8 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 		}
 
 		/* try white-list */
-		if (!efi_signature_verify(regs, msg, db, dbx)) {
+		match = NULL;
+		if (!efi_signature_verify_auth(regs, msg, db, dbx, &match)) {
 			log_debug("Signature was not verified by \"db\"\n");
 			continue;
 		}
@@ -803,6 +805,9 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 		 * a messaged digest embedded in pkcs7's contentInfo
 		 */
 		if (efi_image_verify_digest(regs, msg)) {
+			/* the first db entry that authorised the image */
+			if (!ret)
+				authority = match;
 			ret = true;
 			continue;
 		}
@@ -811,8 +816,22 @@ static bool efi_image_authenticate(void *efi, size_t efi_size)
 	}
 
 	/* last resort try the image sha256 hash in db */
-	if (!ret && efi_signature_lookup_digest(regs, db, false))
+	if (!ret && efi_signature_lookup_digest_auth(regs, db, false, &match)) {
+		authority = match;
 		ret = true;
+	}
+
+	/*
+	 * TCG PC Client PFP: record which db entry authorised this image
+	 * (EV_EFI_VARIABLE_AUTHORITY in PCR 7), before db is freed.
+	 */
+	if (ret && authority && efi_secure_boot_enabled() &&
+	    IS_ENABLED(CONFIG_EFI_TCG2_PROTOCOL) &&
+	    tcg2_measure_image_authority(&authority->owner, authority->data,
+					 authority->size) != EFI_SUCCESS) {
+		log_err("Measuring the image authority failed\n");
+		ret = false;
+	}
 
 out:
 	efi_sigstore_free(db);

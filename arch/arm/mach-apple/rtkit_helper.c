@@ -338,7 +338,6 @@ bool apple_rtkit_helper_allowed(ofnode node)
 		}
 		return true;
 	}
-
 	/*
 	 * A single specifier need not mean stream 1. The generic live
 	 * handoff uses zero to mean no inherited stream. Only helpers

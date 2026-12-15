@@ -340,10 +340,11 @@ bool apple_rtkit_helper_allowed(ofnode node)
 	}
 	/*
 	 * A single specifier need not mean stream 1. The generic live
-	 * handoff uses zero to mean no inherited stream. Only helpers
-	 * with a separate DRAM handoff can start on stream 0.
+	 * handoff uses zero to mean no inherited stream. Helpers with a
+	 * separate DRAM or retained handoff (such as J713 on SID 0) can
+	 * start on stream 0.
 	 */
-	return args.args[0] == 1 || (!args.args[0] && dram);
+	return args.args[0] == 1 || (!args.args[0] && (dram || retained));
 }
 
 static int rtkit_helper_bind(struct udevice *dev)

@@ -511,11 +511,11 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
 #include <string.h>
 typedef int ofnode;
 struct ofnode_phandle_args { int node, args_count; unsigned int args[5]; };
-static bool enabled, halted, disabled, owned;
+static bool enabled, halted, disabled, owned, is_j713;
 static int streams = 1, cells = 1, sid = 1, second_node = 42, error;
 static bool rtkit_helper_os_owned(ofnode n) { (void)n; return owned; }
 static bool apple_mtp_halted_for_os(void) { return halted; }
-static bool of_machine_is_compatible(const char *c) { (void)c; return false; }
+static bool of_machine_is_compatible(const char *c) { return is_j713 && !strcmp(c, "apple,j713"); }
 static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
 static bool ofnode_equal(ofnode a, ofnode b) { return a == b; }
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
@@ -540,7 +540,8 @@ static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
         return node != 0;
     return (node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4")) ||
            (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4")) ||
-           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4"));
+           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4")) ||
+           (node == 5 && !strcmp(compat, "apple,t8132-rtk-helper-asc4"));
 }
 ''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[ret_fn:text.index('\n}', ret_fn) + 2] + '\n' + text[start:end] + r'''
 int main(void) {
@@ -568,8 +569,15 @@ int main(void) {
     assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(3));
     assert(apple_rtkit_helper_allowed(4));
+    assert(!apple_rtkit_helper_allowed(5));
+    is_j713 = true;
+    assert(apple_rtkit_helper_allowed(5));
+    is_j713 = false;
     sid = 2;
     assert(!apple_rtkit_helper_allowed(2));
+    is_j713 = true;
+    assert(!apple_rtkit_helper_allowed(5));
+    is_j713 = false;
     sid = 1;
     cells = 5;
     assert(apple_rtkit_helper_allowed(2));

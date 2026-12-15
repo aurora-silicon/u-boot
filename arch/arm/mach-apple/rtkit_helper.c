@@ -91,21 +91,34 @@ static bool rtkit_helper_inventory_handoff(struct udevice *dev)
 	return apple_rtkit_helper_keeps_running(dev_ofnode(dev));
 }
 
+static bool rtkit_helper_dram_capable(ofnode node)
+{
+	return ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+}
+
 static bool rtkit_helper_uses_dram(struct udevice *dev)
 {
 	return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-	       (device_is_compatible(dev, "apple,t8140-rtk-helper-asc4") ||
-		(of_machine_is_compatible("apple,j614s") &&
-		 device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")));
+	       rtkit_helper_dram_capable(dev_ofnode(dev));
 }
 
-/* J713 and J614s Linux consume the initialized session without owning its RTKit epoch. */
-static bool rtkit_helper_j713_handoff(struct udevice *dev)
+/*
+ * The retained form: Linux consumes the initialized session without owning
+ * its RTKit epoch. Every T6040/T6041 MTP gets it (both are apple,t6041-mtp,
+ * and Linux keys its adoption on that compatible, not on the board); the
+ * T8132 MTP only on the J713.
+ */
+bool apple_rtkit_helper_retained(ofnode node)
 {
 	return (of_machine_is_compatible("apple,j713") &&
-		device_is_compatible(dev, "apple,t8132-rtk-helper-asc4")) ||
-	       (of_machine_is_compatible("apple,j614s") &&
-		device_is_compatible(dev, "apple,t6041-rtk-helper-asc4"));
+		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+}
+
+static bool rtkit_helper_j713_handoff(struct udevice *dev)
+{
+	return apple_rtkit_helper_retained(dev_ofnode(dev));
 }
 
 static void rtkit_helper_read_dma_window(struct udevice *dev)
@@ -241,17 +254,59 @@ static void shmem_destroy(void *cookie, struct apple_rtkit_buffer *buf) {
 }
 
 /*
- * Keep T8140 MTP and its DART untouched in the default build.  Never touch
- * T6040 MTP except for the J614s retained handoff.
+ * The earlier stage hands an MTP to the OS halted when the device tree names
+ * it, by its ADT path, in /chosen/linux-enablement-mac,dapf-halted-handoff.
+ * The OS then cold-starts it, and MTP firmware that has run once does not
+ * survive a second start, so U-Boot must not start it either.
  */
+static bool apple_mtp_halted_for_os(void)
+{
+	ofnode chosen = ofnode_path("/chosen");
+
+	return ofnode_valid(chosen) &&
+	       ofnode_stringlist_search(chosen,
+					"linux-enablement-mac,dapf-halted-handoff",
+					"/arm-io/mtp") >= 0;
+}
+
+/*
+ * Driver model enables the IOMMU before calling a driver's probe. Refuse
+ * both bindings before either device can reprogram an OS-owned DART.
+ * The original live-inventory helpers can pass their first session and
+ * all its buffers to the OS without restarting the firmware.
+ */
+static bool rtkit_helper_os_owned(ofnode node)
+{
+	return apple_rtkit_helper_keeps_running(node) &&
+	       !ofnode_device_is_compatible(node, "apple,t8112-mtp") &&
+	       !ofnode_device_is_compatible(node, "apple,t8122-mtp");
+}
+
+/* Both the helper and the keyboard check this before binding. */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
-	if (ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4"))
-		return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-		       of_machine_is_compatible("apple,j614s");
+	bool dram = rtkit_helper_dram_capable(node);
+	struct ofnode_phandle_args args;
 
-	return !ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
-	       IS_ENABLED(CONFIG_APPLE_MTP_KEYB);
+	if ((dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) || rtkit_helper_os_owned(node))
+		return false;
+	if (!ofnode_device_is_compatible(node, "apple,mtp"))
+		return true;
+
+	/* Starting a second epoch can lose Linux input until the next boot. */
+	if (apple_mtp_halted_for_os() ||
+	    ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0) != 1 ||
+	    ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
+	    (args.args_count != 1 && args.args_count != 5) ||
+	    !ofnode_is_enabled(args.node))
+		return false;
+
+	/*
+	 * A single specifier need not mean stream 1. The generic live
+	 * handoff uses zero to mean no inherited stream. Only helpers
+	 * with a separate DRAM handoff can start on stream 0.
+	 */
+	return args.args[0] == 1 || (!args.args[0] && dram);
 }
 
 static int rtkit_helper_bind(struct udevice *dev)
@@ -277,11 +332,11 @@ static int rtkit_helper_probe(struct udevice *dev)
 	    rtkit_helper_inventory_handoff(dev))
 		rtkit_helper_read_dma_window(dev);
 
-	if (of_machine_is_compatible("apple,j614s") &&
-	    device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
+	/* Checked before the start: this firmware cannot be started twice. */
+	if (device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
 		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
 		if (ret) {
-			printf("J614s: MTP DART bypass unavailable (%d)\n", ret);
+			printf("T6041: MTP DART bypass unavailable (%d)\n", ret);
 			return ret;
 		}
 	}

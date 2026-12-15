@@ -57,6 +57,16 @@ static int apple_rtkit_get_buffers(void *rtk, struct apple_rtkit_buffer *buffers
 }
 static int rtkit_helper_fdt_node(void *blob, struct udevice *dev)
 { return fdt_path_offset(blob, "/mtp"); }
+typedef int ofnode;
+static ofnode dev_ofnode(struct udevice *dev) { return 1; }
+static ofnode apple_mtp_input(ofnode helper) { return helper == 1 ? 2 : 0; }
+static bool ofnode_valid(ofnode node) { return node > 0; }
+static int ofnode_get_path(ofnode node, char *buf, int buflen)
+{
+ if (node != 2 || buflen <= (int)strlen("/fifo/input")) return -ENOSPC;
+ strcpy(buf, "/fifo/input");
+ return 0;
+}
 static void dev_or_flags(struct udevice *dev, int flags) { dev->flags |= flags; }
 static struct udevice *active_dev;
 static char driver_tag;
@@ -86,6 +96,9 @@ int main(void)
   active_dev = &dev; stops = 0;
   assert(!fdt_create_empty_tree(blob, sizeof(blob)));
   if (fault != 5) assert(fdt_add_subnode(blob, 0, "mtp") >= 0);
+  int fifo = fdt_add_subnode(blob, 0, "fifo");
+  assert(fifo >= 0);
+  assert(fdt_add_subnode(blob, fifo, "input") >= 0);
   int resv = fdt_add_subnode(blob, 0, "reserved-memory");
   assert(resv >= 0);
   assert(!fdt_setprop_u32(blob, resv, "#address-cells", 2));
@@ -110,6 +123,10 @@ int main(void)
     const char *status = fdt_getprop(blob, mtp, "status", NULL);
     assert(status && !strcmp(status, "disabled"));
    }
+   int inp = fdt_path_offset(blob, "/fifo/input");
+   assert(inp >= 0);
+   const char *istatus = fdt_getprop(blob, inp, "status", NULL);
+   assert(istatus && !strcmp(istatus, "disabled"));
   } else {
    assert(!result && priv.handoff_published && (dev.flags & DM_FLAG_LEAVE_PD_ON));
    assert(fdt_num_mem_rsv(blob) == 0);

@@ -599,7 +599,9 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 static void rtkit_helper_fdt_disable_j713(struct udevice *dev, void *blob)
 {
 	int node = rtkit_helper_fdt_node(blob, dev);
-	int input;
+	ofnode hid = apple_mtp_input(dev_ofnode(dev));
+	int input = -FDT_ERR_NOTFOUND;
+	char path[256];
 
 	if (node >= 0) {
 		fdt_delprop(blob, node, "linux-enablement-mac,rtkit-inherited");
@@ -608,12 +610,15 @@ static void rtkit_helper_fdt_disable_j713(struct udevice *dev, void *blob)
 		if (fdt_setprop_string(blob, node, "status", "disabled"))
 			fdt_nop_node(blob, node); /* No space needed for the fallback. */
 	}
-	input = fdt_path_offset(blob, "keyboard");
-	if (input >= 0) {
-		input = fdt_parent_offset(blob, input);
-		if (input > 0 && fdt_setprop_string(blob, input, "status", "disabled"))
-			fdt_nop_node(blob, input);
+	if (ofnode_valid(hid) && !ofnode_get_path(hid, path, sizeof(path)))
+		input = fdt_path_offset(blob, path);
+	if (input < 0) {
+		input = fdt_path_offset(blob, "keyboard");
+		if (input >= 0)
+			input = fdt_parent_offset(blob, input);
 	}
+	if (input > 0 && fdt_setprop_string(blob, input, "status", "disabled"))
+		fdt_nop_node(blob, input);
 }
 
 /*

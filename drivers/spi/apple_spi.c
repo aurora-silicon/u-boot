@@ -6,10 +6,14 @@
 
 #include <dm.h>
 #include <clk.h>
+#include <div64.h>
+#include <limits.h>
 #include <spi.h>
 #include <asm/io.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/kernel.h>
 
 #define APPLE_SPI_CTRL			0x000
 #define APPLE_SPI_CTRL_RUN		BIT(0)
@@ -120,12 +124,12 @@ static void apple_spi_tx(struct apple_spi_priv *priv, uint *len,
 			 const void **dout)
 {
 	const u8 *out = *dout;
-	u32 data, fifostat;
+	u32 data, fifostat, level;
 	uint count;
 
 	fifostat = readl(priv->base + APPLE_SPI_FIFOSTAT);
-	count = APPLE_SPI_FIFO_DEPTH -
-		FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_TX, fifostat);
+	level = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_TX, fifostat);
+	count = level < APPLE_SPI_FIFO_DEPTH ? APPLE_SPI_FIFO_DEPTH - level : 0;
 	while (*len > 0 && count > 0) {
 		data = out ? *out++ : 0;
 		writel(data, priv->base + APPLE_SPI_TXDATA);
@@ -210,9 +214,12 @@ static int apple_spi_xfer(struct udevice *dev, unsigned int bitlen,
 static int apple_spi_set_speed(struct udevice *dev, uint speed)
 {
 	struct apple_spi_priv *priv = dev_get_priv(dev);
-	u32 div;
+	u64 div;
 
-	div = DIV_ROUND_UP(priv->clkfreq, speed);
+	if (!speed || !priv->clkfreq)
+		return -EINVAL;
+
+	div = DIV_ROUND_UP_ULL((u64)priv->clkfreq, speed);
 	if (div < APPLE_SPI_CLKDIV_MIN)
 		div = APPLE_SPI_CLKDIV_MIN;
 	if (div > APPLE_SPI_CLKDIV_MAX)
@@ -238,6 +245,7 @@ static int apple_spi_probe(struct udevice *dev)
 {
 	struct apple_spi_priv *priv = dev_get_priv(dev);
 	struct clk clkdev;
+	ulong rate;
 	int ret;
 
 	priv->base = dev_read_addr_ptr(dev);
@@ -247,7 +255,12 @@ static int apple_spi_probe(struct udevice *dev)
 	ret = clk_get_by_index(dev, 0, &clkdev);
 	if (ret)
 		return ret;
-	priv->clkfreq = clk_get_rate(&clkdev);
+	rate = clk_get_rate(&clkdev);
+	if (IS_ERR_VALUE(rate))
+		return rate;
+	if (!rate || rate > U32_MAX)
+		return -EINVAL;
+	priv->clkfreq = rate;
 
 	/* Set CS high (inactive) and disable override and auto-CS */
 	writel(APPLE_SPI_PIN_CS, priv->base + APPLE_SPI_PIN);

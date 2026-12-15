@@ -337,8 +337,10 @@ static int apple_rtkit_wait_pwr(struct apple_rtkit *rtk, const int *state,
 		if (elapsed >= timeout_us)
 			return -ETIMEDOUT;
 		remaining = timeout_us - elapsed;
-		ret = apple_rtkit_poll(rtk, min_t(ulong, remaining,
-						  TIMEOUT_1SEC_US));
+		/* ANS may be silent while saving its context before sleep. */
+		if (target != APPLE_RTKIT_PWR_STATE_SLEEP)
+			remaining = min_t(ulong, remaining, TIMEOUT_1SEC_US);
+		ret = apple_rtkit_poll(rtk, remaining);
 		if (ret < 0)
 			return ret;
 	}

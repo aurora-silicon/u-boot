@@ -11,6 +11,7 @@
 #include <hang.h>
 #include <stdio.h>
 #include <os.h>
+#include <video_console.h>
 
 /**
  * hang - stop processing by staying in an endless loop
@@ -22,11 +23,14 @@
  */
 void hang(void)
 {
+	vidconsole_quiet_boot_end(true);
 #if !defined(CONFIG_XPL_BUILD) || \
 		(CONFIG_IS_ENABLED(LIBCOMMON_SUPPORT) && \
 		 CONFIG_IS_ENABLED(SERIAL))
 	puts("### ERROR ### Please RESET the board ###\n");
 #endif
+	if (CONFIG_IS_ENABLED(VIDEO))
+		video_sync_all();
 	bootstage_error(BOOTSTAGE_ID_NEED_RESET);
 	if (IS_ENABLED(CONFIG_SANDBOX))
 		os_exit(1);

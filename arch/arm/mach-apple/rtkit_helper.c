@@ -216,6 +216,22 @@ static int shmem_setup(void *cookie, struct apple_rtkit_buffer *buf) {
 				   (ulong)buf->buffer + ALIGN(buf->size, SZ_16K));
 		buf->dva = map_to_sysmem(buf->buffer);
 
+		if (priv->dart && !apple_dart_is_bypass(priv->dart)) {
+			int ret = apple_dart_map_identity(priv->dart, buf->dva,
+							  ALIGN(buf->size, SZ_16K));
+			if (ret) {
+				if (priv->dma_end)
+					lmb_free(buf->dva,
+						 ALIGN(buf->size, SZ_16K),
+						 LMB_NOOVERWRITE);
+				else
+					free(buf->buffer);
+				buf->buffer = NULL;
+				buf->dva = 0;
+				return ret;
+			}
+		}
+
 		/* An untracked buffer rules out a live handoff. */
 		if (priv->nbufs < RTKIT_HELPER_MAX_BUFS) {
 			priv->bufs[priv->nbufs].dva = buf->dva;
@@ -356,9 +372,9 @@ static int rtkit_helper_probe(struct udevice *dev)
 
 	/* Checked before the start: this firmware cannot be started twice. */
 	if (rtkit_helper_j713_handoff(dev)) {
-		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
+		ret = priv->dart ? apple_dart_retain_session(priv->dart) : -ENODEV;
 		if (ret) {
-			printf("MTP: DART bypass unavailable (%d)\n", ret);
+			printf("MTP: DART retention unavailable (%d)\n", ret);
 			return ret;
 		}
 	}
@@ -431,7 +447,9 @@ static int rtkit_helper_remove(struct udevice *dev)
 	 * transport is torn down.
 	 */
 	if (priv->handoff_published) {
-		int ret = apple_dart_retain_bypass(priv->dart);
+		int ret = rtkit_helper_j713_handoff(dev) ?
+			apple_dart_retain_session(priv->dart) :
+			apple_dart_retain_bypass(priv->dart);
 
 		/* A published J713 inventory already promises a running session.
 		 * Removal errors alone cannot stop EFI/booti from entering Linux. */
@@ -512,13 +530,14 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 	fdt64_t reg[2];
 	fdt32_t regions[RTKIT_HELPER_MAX_BUFS], inventory[4 * 5];
 	struct apple_rtkit_buffer buffers[4];
-	int nbufs;
+	phys_addr_t pt_pages[16];
+	int nbufs, npt;
 
 	if (!priv->input_ready || !priv->rtk || !priv->dart ||
 	    priv->nbufs > RTKIT_HELPER_MAX_BUFS ||
 	    !(readl(priv->asc + REG_CPU_CTRL) & REG_CPU_CTRL_RUN))
 		return -ENODEV;
-	ret = apple_dart_retain_bypass(priv->dart);
+	ret = apple_dart_retain_session(priv->dart);
 	if (ret)
 		return ret;
 
@@ -543,6 +562,25 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 		inventory[5 * i + 4] = cpu_to_fdt32(b->is_mapped);
 	}
 
+	npt = apple_dart_get_pt_pages(priv->dart, pt_pages, ARRAY_SIZE(pt_pages));
+	if (npt < 0)
+		return npt;
+	u32 mtp_phandle = 0;
+
+	if (npt > 0) {
+		node = rtkit_helper_fdt_node(blob, dev);
+		if (node < 0)
+			return node;
+		mtp_phandle = fdt_get_phandle(blob, node);
+		if (!mtp_phandle) {
+			ret = fdt_generate_phandle(blob, &mtp_phandle);
+			ret = ret ?: fdt_setprop_u32(blob, node, "phandle",
+						     mtp_phandle);
+			if (ret)
+				return ret;
+		}
+	}
+
 	for (int i = 0; i < priv->nbufs; i++) {
 		/* EFI consumes no-map reserved-memory nodes as reserved memory;
 		 * Linux retains the same explicit ownership record after EFI boot. */
@@ -557,6 +595,12 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 		reg[1] = cpu_to_fdt64(priv->bufs[i].size);
 		ret = fdt_setprop(blob, sub, "reg", reg, sizeof(reg));
 		ret = ret ?: fdt_setprop_empty(blob, sub, "no-map");
+		if (!ret && mtp_phandle) {
+			ret = fdt_setprop_u32(blob, sub, "iommu-addresses",
+					      mtp_phandle);
+			ret = ret ?: fdt_appendprop(blob, sub, "iommu-addresses",
+						    reg, sizeof(reg));
+		}
 		if (ret)
 			return ret;
 		u32 phandle = fdt_get_phandle(blob, sub);
@@ -568,6 +612,22 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 				return ret;
 		}
 		regions[i] = cpu_to_fdt32(phandle);
+	}
+	for (int i = 0; i < npt; i++) {
+		snprintf(name, sizeof(name), "mtp-dart-pt@%llx",
+			 (unsigned long long)pt_pages[i]);
+		resv = fdt_path_offset(blob, "/reserved-memory");
+		sub = fdt_subnode_offset(blob, resv, name);
+		if (sub == -FDT_ERR_NOTFOUND)
+			sub = fdt_add_subnode(blob, resv, name);
+		if (sub < 0)
+			return sub;
+		reg[0] = cpu_to_fdt64(pt_pages[i]);
+		reg[1] = cpu_to_fdt64(SZ_16K);
+		ret = fdt_setprop(blob, sub, "reg", reg, sizeof(reg));
+		ret = ret ?: fdt_setprop_empty(blob, sub, "no-map");
+		if (ret)
+			return ret;
 	}
 	node = rtkit_helper_fdt_node(blob, dev);
 	if (node < 0)

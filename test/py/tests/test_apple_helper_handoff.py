@@ -22,6 +22,8 @@ def test_helper_reserves_live_buffers(tmp_path):
 #include "libfdt.h"
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef uint64_t phys_addr_t;
+#define SZ_16K 16384
 #define REG_CPU_CTRL 0x44
 #define REG_CPU_CTRL_RUN 0x10
 #define RTKIT_HELPER_MAX_BUFS 8
@@ -44,7 +46,9 @@ static u32 ctrl;
 static int bypass_error;
 static struct rtkit_helper_priv *dev_get_priv(struct udevice *dev) { return &priv; }
 static u32 readl(void *addr) { return ctrl; }
-static int apple_dart_retain_bypass(void *dart) { return bypass_error; }
+static int apple_dart_retain_session(void *dart) { return bypass_error; }
+static int apple_dart_get_pt_pages(void *dart, phys_addr_t *pages, int max_pages)
+{ (void)dart; (void)pages; (void)max_pages; return 0; }
 static int apple_rtkit_get_buffers(void *rtk, struct apple_rtkit_buffer *buffers, size_t count)
 {
  assert(count >= 3);
@@ -345,8 +349,9 @@ def test_helper_stopped_poll_and_frozen_inventory(tmp_path):
 #include <string.h>
 #include <errno.h>
 typedef uint64_t u64;typedef uint32_t u32;typedef unsigned long ulong;
-typedef uint64_t fdt_size_t;typedef uint64_t fdt_addr_t;
+typedef uint64_t fdt_size_t;typedef uint64_t fdt_addr_t;typedef uint64_t phys_addr_t;
 #define SZ_16K 16384
+#define LMB_NOOVERWRITE 1
 #define ALIGN(v,a) (((v)+(a)-1)&~((a)-1))
 #define ALIGN_DOWN(v,a) ((v)&~((a)-1))
 #define FDT_ADDR_T_NONE UINT64_MAX
@@ -356,7 +361,7 @@ typedef uint64_t fdt_size_t;typedef uint64_t fdt_addr_t;
 #define dev_err(...) ((void)0)
 struct rtkit_helper_buf {u64 dva;size_t size;};
 struct rtkit_helper_priv {
- void *rtk;bool handoff_published,input_ready,sram_stolen;int nbufs;
+ void *rtk,*dart;u64 dma_end;bool handoff_published,input_ready,sram_stolen;int nbufs;
  struct rtkit_helper_buf bufs[8];
 };
 struct udevice {struct rtkit_helper_priv *priv;bool active;u32 flags;};
@@ -365,6 +370,10 @@ static unsigned allocs,polls,sram_reads;static unsigned char arena[65536];
 static void *dev_get_priv(struct udevice *d){return d->priv;}
 static bool device_active(struct udevice *d){return d->active;}
 static u32 dev_get_flags(struct udevice *d){return d->flags;}
+static bool apple_dart_is_bypass(void *d){(void)d;return true;}
+static int apple_dart_map_identity(void *d,phys_addr_t pa,size_t sz){(void)d;(void)pa;(void)sz;return 0;}
+static long lmb_free(phys_addr_t b,size_t s,int f){(void)b;(void)s;(void)f;return 0;}
+static void free(void *p){(void)p;}
 static int apple_rtkit_poll(void *rtk,ulong timeout){assert(rtk==(void *)1&&timeout==0);polls++;return 0;}
 static bool rtkit_helper_uses_dram(struct udevice *d){(void)d;return true;}
 static void *rtkit_helper_alloc(struct rtkit_helper_priv *p,size_t size){(void)p;assert(size<=sizeof(arena));allocs++;return arena;}
@@ -426,6 +435,7 @@ static int retention_error,stops,frees,panics;static bool j713=true,j613;
 static jmp_buf boundary;
 static void *dev_get_priv(struct udevice *d) { return d->priv; }
 static int apple_dart_retain_bypass(void *d) { assert(d);return retention_error; }
+static int apple_dart_retain_session(void *d) { assert(d);return retention_error; }
 static bool rtkit_helper_j713_handoff(struct udevice *d) { assert(d);return j713; }
 static bool rtkit_helper_inventory_handoff(struct udevice *d) { assert(d);return j613; }
 static void apple_rtkit_free(void *r) { assert(r);frees++; }
@@ -795,7 +805,7 @@ static bool rtkit_helper_j713_handoff(struct udevice *d) { (void)d; return true;
 static bool rtkit_helper_inventory_handoff(struct udevice *d) { (void)d; return false; }
 static void rtkit_helper_read_dma_window(struct udevice *d)
 { ((struct rtkit_helper_priv *)d->priv)->dart = &fake_dart; }
-static int apple_dart_retain_bypass(struct udevice *d)
+static int apple_dart_retain_session(struct udevice *d)
 { assert(d == &fake_dart); retained++; return 0; }
 static void apple_dart_release_bypass(struct udevice *d)
 { if (d == &fake_dart) released++; }

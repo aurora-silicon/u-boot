@@ -11,6 +11,11 @@
 #include <efi_loader.h>
 #include <errno.h>
 #include <malloc.h>
+#include <time.h>
+
+/* 100 ms handles slow/buffered serial links without blocking on truncated UTF-8 */
+#define CONSOLE_READ_TIMEOUT_US 100000
+#define CONSOLE_READ_MAX_RETRIES 64
 
 /**
  * codepage_437 - Unicode to codepage 437 translation table
@@ -109,7 +114,13 @@ static u8 read_string(void *data)
  */
 static u8 read_console(void *data)
 {
+	unsigned long start = timer_get_us();
 	int ch;
+
+	while (!tstc()) {
+		if (timer_get_us() - start >= CONSOLE_READ_TIMEOUT_US)
+			return 0;
+	}
 
 	ch = getchar();
 	if (ch < 0)
@@ -119,7 +130,9 @@ static u8 read_console(void *data)
 
 int console_read_unicode(s32 *code)
 {
-	for (;;) {
+	int i;
+
+	for (i = 0; i < CONSOLE_READ_MAX_RETRIES; i++) {
 		s32 c;
 
 		if (!tstc()) {
@@ -134,6 +147,8 @@ int console_read_unicode(s32 *code)
 			return 0;
 		}
 	}
+
+	return 1;
 }
 
 s32 utf8_get(const char **src)

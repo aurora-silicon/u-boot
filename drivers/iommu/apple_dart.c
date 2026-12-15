@@ -37,8 +37,8 @@
 #define  DART_T8020_TTBR_VALID			BIT(31)
 
 #define DART_T8110_PARAMS3		0x0008
-#define  DART_T8110_PARAMS3_PA_WIDTH	GENMASK(23, 16)
-#define  DART_T8110_PARAMS3_VA_WIDTH	GENMASK(31, 24)
+#define  DART_T8110_PARAMS3_PA_WIDTH	GENMASK(29, 24)
+#define  DART_T8110_PARAMS3_VA_WIDTH	GENMASK(21, 16)
 #define DART_T8110_PARAMS4		0x000c
 #define  DART_T8110_PARAMS4_NSID_MASK		(0x1ff << 0)
 #define  DART_T8110_MAX_STREAMS			256
@@ -199,6 +199,130 @@ static int apple_dart_t8110_flush_tlb(struct apple_dart_priv *priv)
 	return 0;
 }
 
+static void apple_dart_4l_clear_range(struct apple_dart_priv *priv,
+				      dma_addr_t dva, phys_size_t size)
+{
+	dma_addr_t end = dva + size;
+	dma_addr_t cur;
+	u64 *dirty_l2 = NULL;
+
+	for (cur = dva; cur < end; cur += DART_PAGE_SIZE) {
+		size_t idx0 = (cur >> 36) & 0x7ff;
+		size_t idx1 = (cur >> 25) & 0x7ff;
+		size_t idx2 = (cur >> 14) & 0x7ff;
+		phys_addr_t l1_pa, l2_pa;
+		u64 *l1, *l2;
+
+		if (!(priv->l0[idx0] & DART_T8110_PTE_VALID))
+			continue;
+		l1_pa = (priv->l0[idx0] & DART_T8110_PTE_PADDR_MASK) <<
+			DART_T8110_PTE_PADDR_SHIFT;
+		l1 = map_sysmem(l1_pa, DART_PAGE_SIZE);
+		if (!(l1[idx1] & DART_T8110_PTE_VALID))
+			continue;
+		l2_pa = (l1[idx1] & DART_T8110_PTE_PADDR_MASK) <<
+			DART_T8110_PTE_PADDR_SHIFT;
+		l2 = map_sysmem(l2_pa, DART_PAGE_SIZE);
+		if (dirty_l2 && dirty_l2 != l2)
+			flush_dcache_range((unsigned long)dirty_l2,
+					   (unsigned long)dirty_l2 +
+					   DART_PAGE_SIZE);
+		l2[idx2] = DART_L2_INVAL;
+		dirty_l2 = l2;
+	}
+	if (dirty_l2)
+		flush_dcache_range((unsigned long)dirty_l2,
+				   (unsigned long)dirty_l2 + DART_PAGE_SIZE);
+}
+
+static int apple_dart_4l_map_range(struct apple_dart_priv *priv,
+				   dma_addr_t dva, phys_addr_t paddr,
+				   phys_size_t size, bool *dva_tainted)
+{
+	phys_size_t off;
+	u64 *dirty_l2 = NULL;
+	int ret;
+
+	if (dva_tainted)
+		*dva_tainted = false;
+
+	for (off = 0; off < size; off += DART_PAGE_SIZE) {
+		dma_addr_t cur_dva = dva + off;
+		phys_addr_t cur_pa = paddr + off;
+		size_t idx0 = (cur_dva >> 36) & 0x7ff;
+		size_t idx1 = (cur_dva >> 25) & 0x7ff;
+		size_t idx2 = (cur_dva >> 14) & 0x7ff;
+		phys_addr_t l1_pa, l2_pa;
+		u64 *l1, *l2;
+
+		if (priv->l0[idx0] & DART_T8110_PTE_VALID) {
+			l1_pa = (priv->l0[idx0] & DART_T8110_PTE_PADDR_MASK) <<
+				DART_T8110_PTE_PADDR_SHIFT;
+			l1 = map_sysmem(l1_pa, DART_PAGE_SIZE);
+		} else {
+			l1 = apple_dart_alloc_pt_page(priv, &l1_pa);
+			if (!l1) {
+				ret = -ENOMEM;
+				goto err_rollback;
+			}
+			priv->l0[idx0] = ((l1_pa >> DART_T8110_PTE_PADDR_SHIFT) &
+					  DART_T8110_PTE_PADDR_MASK) |
+					 DART_T8110_PTE_VALID;
+			flush_dcache_range((unsigned long)priv->l0,
+					   (unsigned long)priv->l0 +
+					   DART_PAGE_SIZE);
+		}
+
+		if (l1[idx1] & DART_T8110_PTE_VALID) {
+			l2_pa = (l1[idx1] & DART_T8110_PTE_PADDR_MASK) <<
+				DART_T8110_PTE_PADDR_SHIFT;
+			l2 = map_sysmem(l2_pa, DART_PAGE_SIZE);
+		} else {
+			l2 = apple_dart_alloc_pt_page(priv, &l2_pa);
+			if (!l2) {
+				ret = -ENOMEM;
+				goto err_rollback;
+			}
+			l1[idx1] = ((l2_pa >> DART_T8110_PTE_PADDR_SHIFT) &
+				    DART_T8110_PTE_PADDR_MASK) |
+				   DART_T8110_PTE_VALID;
+			flush_dcache_range((unsigned long)l1,
+					   (unsigned long)l1 + DART_PAGE_SIZE);
+		}
+
+		if (dirty_l2 && dirty_l2 != l2)
+			flush_dcache_range((unsigned long)dirty_l2,
+					   (unsigned long)dirty_l2 +
+					   DART_PAGE_SIZE);
+		l2[idx2] = ((cur_pa >> DART_T8110_PTE_PADDR_SHIFT) &
+			    DART_T8110_PTE_PADDR_MASK) |
+			   DART_L2_VALID | DART_L2_START(0LL) |
+			   DART_L2_END(~0LL);
+		dirty_l2 = l2;
+	}
+	if (dirty_l2)
+		flush_dcache_range((unsigned long)dirty_l2,
+				   (unsigned long)dirty_l2 + DART_PAGE_SIZE);
+
+	ret = priv->flush_tlb(priv);
+	if (ret) {
+		apple_dart_4l_clear_range(priv, dva, size);
+		if (dva_tainted)
+			*dva_tainted = true;
+		return ret;
+	}
+
+	return 0;
+
+err_rollback:
+	if (off) {
+		apple_dart_4l_clear_range(priv, dva, off);
+		if (priv->flush_tlb(priv) && dva_tainted)
+			*dva_tainted = true;
+	}
+	return ret;
+}
+
 static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 {
 	struct apple_dart_priv *priv = dev_get_priv(dev);
@@ -210,7 +334,7 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	if (priv->bypass)
 		return (phys_addr_t)addr;
 
-	if (!priv->l2 || !size)
+	if ((!priv->l2 && !(priv->four_level && priv->l0)) || !size)
 		return IOMMU_DMA_MAPPING_ERROR;
 
 	paddr = ALIGN_DOWN((phys_addr_t)addr, DART_PAGE_SIZE);
@@ -219,6 +343,13 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	    size > priv->dvaend - priv->dvabase - off)
 		return IOMMU_DMA_MAPPING_ERROR;
 	psize = ALIGN(size + off, DART_PAGE_SIZE);
+
+	if (priv->four_level) {
+		u64 pa_limit = 1ULL << priv->oas;
+
+		if (paddr >= pa_limit || psize > pa_limit - paddr)
+			return IOMMU_DMA_MAPPING_ERROR;
+	}
 
 	dva = io_lmb_alloc(&priv->io_lmb, psize, DART_PAGE_SIZE);
 	if (!dva) {
@@ -231,6 +362,19 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 		dev_err(dev, "DVA allocation %#llx+%#llx out of bounds\n",
 			(unsigned long long)dva, (unsigned long long)psize);
 		return IOMMU_DMA_MAPPING_ERROR;
+	}
+
+	if (priv->four_level) {
+		bool dva_tainted = false;
+
+		ret = apple_dart_4l_map_range(priv, dva, paddr, psize,
+					      &dva_tainted);
+		if (ret) {
+			if (!dva_tainted)
+				io_lmb_free(&priv->io_lmb, dva, psize);
+			return IOMMU_DMA_MAPPING_ERROR;
+		}
+		return dva + off;
 	}
 
 	idx = dva / DART_PAGE_SIZE;
@@ -262,7 +406,8 @@ static void apple_dart_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 	phys_size_t psize, off;
 	size_t i, idx, npages;
 
-	if (priv->bypass || iommu_dma_mapping_error(addr) || !priv->l2 || !size)
+	if (priv->bypass || iommu_dma_mapping_error(addr) ||
+	    (!priv->l2 && !(priv->four_level && priv->l0)) || !size)
 		return;
 
 	if (addr < priv->dvabase || addr >= priv->dvaend ||
@@ -275,6 +420,15 @@ static void apple_dart_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 	dva = ALIGN_DOWN(addr, DART_PAGE_SIZE);
 	off = addr - dva;
 	psize = ALIGN(size + off, DART_PAGE_SIZE);
+
+	if (priv->four_level) {
+		apple_dart_4l_clear_range(priv, dva, psize);
+		if (priv->flush_tlb(priv))
+			/* Keep DVA reserved if TLB invalidation failed. */
+			return;
+		io_lmb_free(&priv->io_lmb, dva, psize);
+		return;
+	}
 
 	idx = dva / DART_PAGE_SIZE;
 	npages = psize / DART_PAGE_SIZE;
@@ -324,11 +478,6 @@ static int apple_dart_probe(struct udevice *dev)
 		priv->ias = FIELD_GET(DART_T8110_PARAMS3_VA_WIDTH, params3);
 		priv->oas = FIELD_GET(DART_T8110_PARAMS3_PA_WIDTH, params3);
 		priv->four_level = priv->ias > 36;
-		if (priv->four_level && (priv->ias > 42 || priv->oas < 36 || priv->oas > 42)) {
-			dev_err(dev, "Unsupported DART address width AS %u -> %u\n",
-				priv->ias, priv->oas);
-			return -EINVAL;
-		}
 
 		params4 = readl(priv->base + DART_T8110_PARAMS4);
 		priv->nsid = params4 & DART_T8110_PARAMS4_NSID_MASK;
@@ -427,6 +576,13 @@ static int apple_dart_probe(struct udevice *dev)
 
 	if (priv->four_level) {
 		u32 ttbr, tcr;
+
+		if (priv->ias > 42 || priv->oas < 36 || priv->oas > 42) {
+			dev_err(dev, "Unsupported DART address width AS %u -> %u\n",
+				priv->ias, priv->oas);
+			io_lmb_teardown(&priv->io_lmb);
+			return -EINVAL;
+		}
 
 		priv->l0 = apple_dart_alloc_pt_page(priv, &priv->l0_pa);
 		if (!priv->l0) {
@@ -617,7 +773,6 @@ bool apple_dart_is_bypass(struct udevice *dev)
 int apple_dart_map_identity(struct udevice *dev, phys_addr_t paddr, size_t size)
 {
 	struct apple_dart_priv *priv;
-	phys_addr_t end, pa;
 	u64 va_limit;
 
 	if (!dev || dev->driver != DM_DRIVER_GET(apple_dart) ||
@@ -635,53 +790,7 @@ int apple_dart_map_identity(struct udevice *dev, phys_addr_t paddr, size_t size)
 	if (paddr >= va_limit || size > va_limit - paddr)
 		return -EINVAL;
 
-	end = paddr + size;
-	for (pa = paddr; pa < end; pa += DART_PAGE_SIZE) {
-		size_t idx0 = (pa >> 36) & 0x7ff;
-		size_t idx1 = (pa >> 25) & 0x7ff;
-		size_t idx2 = (pa >> 14) & 0x7ff;
-		phys_addr_t l1_pa, l2_pa;
-		u64 *l1, *l2;
-
-		if (priv->l0[idx0] & DART_T8110_PTE_VALID) {
-			l1_pa = (priv->l0[idx0] & DART_T8110_PTE_PADDR_MASK) <<
-				DART_T8110_PTE_PADDR_SHIFT;
-			l1 = map_sysmem(l1_pa, DART_PAGE_SIZE);
-		} else {
-			l1 = apple_dart_alloc_pt_page(priv, &l1_pa);
-			if (!l1)
-				return -ENOMEM;
-			priv->l0[idx0] = ((l1_pa >> DART_T8110_PTE_PADDR_SHIFT) &
-					  DART_T8110_PTE_PADDR_MASK) |
-					 DART_T8110_PTE_VALID;
-			flush_dcache_range((unsigned long)priv->l0,
-					   (unsigned long)priv->l0 + DART_PAGE_SIZE);
-		}
-
-		if (l1[idx1] & DART_T8110_PTE_VALID) {
-			l2_pa = (l1[idx1] & DART_T8110_PTE_PADDR_MASK) <<
-				DART_T8110_PTE_PADDR_SHIFT;
-			l2 = map_sysmem(l2_pa, DART_PAGE_SIZE);
-		} else {
-			l2 = apple_dart_alloc_pt_page(priv, &l2_pa);
-			if (!l2)
-				return -ENOMEM;
-			l1[idx1] = ((l2_pa >> DART_T8110_PTE_PADDR_SHIFT) &
-				    DART_T8110_PTE_PADDR_MASK) |
-				   DART_T8110_PTE_VALID;
-			flush_dcache_range((unsigned long)l1,
-					   (unsigned long)l1 + DART_PAGE_SIZE);
-		}
-
-		l2[idx2] = ((pa >> DART_T8110_PTE_PADDR_SHIFT) &
-			    DART_T8110_PTE_PADDR_MASK) |
-			   DART_L2_VALID | DART_L2_START(0LL) |
-			   DART_L2_END(~0LL);
-		flush_dcache_range((unsigned long)l2,
-				   (unsigned long)l2 + DART_PAGE_SIZE);
-	}
-
-	return priv->flush_tlb(priv);
+	return apple_dart_4l_map_range(priv, paddr, paddr, size, NULL);
 }
 
 int apple_dart_get_pt_pages(struct udevice *dev, phys_addr_t *pages, int max_pages)

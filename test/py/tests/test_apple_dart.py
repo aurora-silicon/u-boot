@@ -84,6 +84,7 @@ static u32 mmio_regs[MMIO_SIZE / 4];
 static int mmio_oob_writes;
 static int mmio_ttbr_writes;
 static int mmio_tcr_writes;
+static int mmio_tlb_flushes;
 static bool mock_tlb_timeout;
 /* Mask of TCR bits rejected by hardware (e.g. DART v2.4 refusing bypass). */
 static u32 mock_tcr_reject_mask;
@@ -118,6 +119,8 @@ static void writel(u32 val, void *addr)
             val = 0;
         val &= ~mock_tcr_reject_mask;
     }
+    if (off == 0x0080 || off == 0x0020)
+        mmio_tlb_flushes++;
     mmio_regs[off / 4] = val;
 }
 
@@ -217,9 +220,11 @@ static int io_lmb_free(struct lmb *io_lmb, phys_addr_t base, phys_size_t size)
     return 0;
 }
 
-/* Mock physical page-table backing pool (42-bit PAs mapped to host pages). */
+/* Mock physical page-table backing pool (configurable PA base for OAS tests). */
 #define MOCK_PT_BASE 0x100fff00000ULL
 #define MOCK_PT_MAX 32
+static phys_addr_t mock_pt_base = MOCK_PT_BASE;
+static int mock_pt_fail_at = -1;
 static void *mock_pt_host[MOCK_PT_MAX];
 static int mock_pt_live;
 static int mock_pt_next;
@@ -229,9 +234,9 @@ static int lmb_alloc_mem(int type, u64 align, phys_addr_t *addr,
 {
     (void)type; (void)flags;
     assert(align == SZ_16K && size == SZ_16K);
-    if (mock_pt_next >= MOCK_PT_MAX)
+    if (mock_pt_next >= MOCK_PT_MAX || mock_pt_next == mock_pt_fail_at)
         return -ENOMEM;
-    phys_addr_t pa = MOCK_PT_BASE + (phys_addr_t)mock_pt_next * SZ_16K;
+    phys_addr_t pa = mock_pt_base + (phys_addr_t)mock_pt_next * SZ_16K;
     if (pa + size - 1 > *addr)
         return -ENOMEM;
     void *ptr = NULL;
@@ -247,8 +252,8 @@ static int lmb_alloc_mem(int type, u64 align, phys_addr_t *addr,
 static long lmb_free(phys_addr_t base, phys_size_t size, int flags)
 {
     (void)flags;
-    assert(size == SZ_16K && base >= MOCK_PT_BASE);
-    size_t idx = (base - MOCK_PT_BASE) / SZ_16K;
+    assert(size == SZ_16K && base >= mock_pt_base);
+    size_t idx = (base - mock_pt_base) / SZ_16K;
     assert(idx < (size_t)mock_pt_next && mock_pt_host[idx]);
     free(mock_pt_host[idx]);
     mock_pt_host[idx] = NULL;
@@ -259,8 +264,8 @@ static long lmb_free(phys_addr_t base, phys_size_t size, int flags)
 static void *map_sysmem(phys_addr_t paddr, unsigned long len)
 {
     (void)len;
-    assert(paddr >= MOCK_PT_BASE);
-    size_t idx = (paddr - MOCK_PT_BASE) / SZ_16K;
+    assert(paddr >= mock_pt_base);
+    size_t idx = (paddr - mock_pt_base) / SZ_16K;
     assert(idx < (size_t)mock_pt_next && mock_pt_host[idx]);
     return mock_pt_host[idx];
 }
@@ -273,6 +278,7 @@ static void reset_mocks(void)
     mmio_oob_writes = 0;
     mmio_ttbr_writes = 0;
     mmio_tcr_writes = 0;
+    mmio_tlb_flushes = 0;
     mock_tlb_timeout = false;
     alloc_fail_at = -1;
     alloc_calls = 0;
@@ -295,6 +301,8 @@ static void reset_mocks(void)
     }
     mock_pt_live = 0;
     mock_pt_next = 0;
+    mock_pt_base = MOCK_PT_BASE;
+    mock_pt_fail_at = -1;
 }
 
 static void test_t8110_nsid_validation(void)
@@ -536,6 +544,166 @@ static void test_v24_bypass_fallback_and_four_level(void)
     assert(mock_pt_live == 0 && lmb_active == 0);
 }
 
+static void test_params3_asymmetric_and_bypass_width(void)
+{
+    struct apple_dart_priv priv;
+    struct udevice dev = {
+        .priv = &priv,
+        .driver = &mock_driver_tag,
+        .compat = "apple,t8110-dart",
+        .active = true,
+    };
+
+    /* PA=42 (0x2a), VA=36 (0x24) with upper bits in [31:30] and [23:22] set -> 3-level. */
+    reset_mocks();
+    memset(&priv, 0, sizeof(priv));
+    mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0xeae40204U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 16;
+    mock_tcr_reject_mask = DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART;
+    assert(apple_dart_probe(&dev) == 0);
+    assert(priv.oas == 42 && priv.ias == 36 && !priv.four_level);
+    assert(priv.l1 != NULL && priv.l2 != NULL && priv.l0 == NULL);
+    assert(mmio_regs[DART_T8110_TCR_BASE / 4] == DART_T8110_TCR_TRANSLATE_ENABLE);
+    assert(apple_dart_remove(&dev) == 0);
+    assert(live_allocs == 0 && lmb_active == 0);
+
+    /* PA=38 (0x26), VA=42 (0x2a) with upper bits set -> 4-level, oas=38, ias=42. */
+    reset_mocks();
+    memset(&priv, 0, sizeof(priv));
+    mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0xe6ea0204U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 16;
+    mock_tcr_reject_mask = DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART;
+    /* Default 41-bit mock_pt_base exceeds 38-bit PA cap -> probe fails cleanly. */
+    assert(apple_dart_probe(&dev) == -ENOMEM);
+    assert(priv.oas == 38 && priv.ias == 42 && priv.four_level);
+    assert(lmb_active == 0 && mock_pt_live == 0);
+
+    /* With a 38-bit-safe PT pool base, probe succeeds and enforces 38-bit PA cap. */
+    reset_mocks();
+    memset(&priv, 0, sizeof(priv));
+    mock_pt_base = 0x3000000000ULL;
+    mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0xe6ea0204U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 16;
+    mock_tcr_reject_mask = DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART;
+    assert(apple_dart_probe(&dev) == 0);
+    assert(priv.oas == 38 && priv.ias == 42 && priv.four_level);
+    assert(apple_dart_ops.map(&dev, (void *)(1ULL << 38), DART_PAGE_SIZE) ==
+           IOMMU_DMA_MAPPING_ERROR);
+    assert(lmb_alloc_calls == 0);
+    assert(apple_dart_remove(&dev) == 0);
+    assert(mock_pt_live == 0 && lmb_active == 0);
+
+    /* Future >42-bit DART (PA=44, VA=44) succeeds when bypass is accepted. */
+    reset_mocks();
+    memset(&priv, 0, sizeof(priv));
+    mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0x2c2c0204U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 16;
+    assert(apple_dart_probe(&dev) == 0);
+    assert(priv.bypass == 1 && priv.oas == 44 && priv.ias == 44);
+    assert(apple_dart_remove(&dev) == 0);
+    assert(lmb_active == 0);
+
+    /* Same >42-bit DART fails cleanly with -EINVAL only if bypass is refused. */
+    reset_mocks();
+    memset(&priv, 0, sizeof(priv));
+    mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0x2c2c0204U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 16;
+    mock_tcr_reject_mask = DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART;
+    assert(apple_dart_probe(&dev) == -EINVAL);
+    assert(lmb_active == 0 && mock_pt_live == 0);
+}
+
+static void test_four_level_iommu_ops_and_rollback(void)
+{
+    struct apple_dart_priv priv;
+    struct udevice dev = {
+        .priv = &priv,
+        .driver = &mock_driver_tag,
+        .compat = "apple,t8110-dart",
+        .active = true,
+    };
+    phys_addr_t pages[16];
+
+    reset_mocks();
+    memset(&priv, 0, sizeof(priv));
+    mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0x2a2a0204U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 16;
+    mock_tcr_reject_mask = DART_T8110_TCR_BYPASS_DAPF | DART_T8110_TCR_BYPASS_DART;
+    assert(apple_dart_probe(&dev) == 0);
+    assert(priv.four_level && priv.l0 && !priv.l2 && !priv.bypass);
+
+    /* Standard iommu_ops map/unmap works on a 4-level DART (e.g. xHCI DMA). */
+    mmio_tlb_flushes = 0;
+    dma_addr_t mapped = apple_dart_ops.map(&dev, (void *)0x10080001234ULL, 0x5000);
+    assert(mapped == priv.dvabase + 0x1234);
+    assert(mmio_tlb_flushes == 16);
+    assert(apple_dart_get_pt_pages(&dev, pages, 16) == 3);
+
+    u64 *l0 = map_sysmem(pages[0], SZ_16K);
+    u64 *l1 = map_sysmem(pages[1], SZ_16K);
+    u64 *l2 = map_sysmem(pages[2], SZ_16K);
+    assert((l0[0] & DART_T8110_PTE_VALID) &&
+           ((l0[0] & DART_T8110_PTE_PADDR_MASK) << 4) == pages[1]);
+    assert((l1[0] & DART_T8110_PTE_VALID) &&
+           ((l1[0] & DART_T8110_PTE_PADDR_MASK) << 4) == pages[2]);
+    assert(l2[1] == (((0x10080000000ULL >> 4) & DART_T8110_PTE_PADDR_MASK) |
+                     DART_L2_VALID | (0xfffULL << 40)));
+    assert(l2[2] == (((0x10080004000ULL >> 4) & DART_T8110_PTE_PADDR_MASK) |
+                     DART_L2_VALID | (0xfffULL << 40)));
+    assert(l2[3] == DART_L2_INVAL);
+
+    /* Unmap clears both 4-level leaf PTEs, flushes TLB, and frees DVA. */
+    mmio_tlb_flushes = 0;
+    apple_dart_ops.unmap(&dev, mapped, 0x5000);
+    assert(mmio_tlb_flushes == 16);
+    assert(lmb_free_calls == 1);
+    assert(lmb_last_freed_dva == priv.dvabase &&
+           lmb_last_freed_size == 2 * DART_PAGE_SIZE);
+    assert(l2[1] == DART_L2_INVAL && l2[2] == DART_L2_INVAL);
+
+    /* TLB timeout during 4-level map clears PTEs and keeps DVA reserved. */
+    lmb_free_calls = 0;
+    mock_tlb_timeout = true;
+    assert(apple_dart_ops.map(&dev, (void *)0x10080008000ULL, DART_PAGE_SIZE) ==
+           IOMMU_DMA_MAPPING_ERROR);
+    assert(lmb_free_calls == 0);
+    assert(l2[3] == DART_L2_INVAL);
+    mock_tlb_timeout = false;
+
+    /* Partial OOM in apple_dart_map_identity rolls back earlier leaf PTEs + flushes TLB. */
+    /* Next allocations: pt[3]=L1 for 0x100..., pt[4]=L2 for 0x100fe..., pt[5]=FAIL for 0x10100... */
+    mock_pt_fail_at = 5;
+    mmio_tlb_flushes = 0;
+    assert(apple_dart_map_identity(&dev, 0x100ffffc000ULL, 2 * DART_PAGE_SIZE) ==
+           -ENOMEM);
+    assert(mmio_tlb_flushes == 16);
+    assert(apple_dart_get_pt_pages(&dev, pages, 16) == 5);
+    u64 *id_l2 = map_sysmem(pages[4], SZ_16K);
+    assert(id_l2[(0x100ffffc000ULL >> 14) & 0x7ff] == DART_L2_INVAL);
+
+    /* Partial OOM in apple_dart_map crossing a 32 MiB L2 boundary rolls back + frees DVA. */
+    lmb_free_calls = 0;
+    lmb_override_dva = 0x1ffc000ULL;
+    mmio_tlb_flushes = 0;
+    assert(apple_dart_ops.map(&dev, (void *)0x10080000000ULL, 2 * DART_PAGE_SIZE) ==
+           IOMMU_DMA_MAPPING_ERROR);
+    assert(mmio_tlb_flushes == 16);
+    assert(lmb_free_calls == 1);
+    assert(lmb_last_freed_dva == 0x1ffc000ULL &&
+           lmb_last_freed_size == 2 * DART_PAGE_SIZE);
+    assert(l2[(0x1ffc000ULL >> 14) & 0x7ff] == DART_L2_INVAL);
+    lmb_override_dva = 0;
+
+    assert(apple_dart_remove(&dev) == 0);
+    assert(mock_pt_live == 0 && lmb_active == 0);
+}
+
 int main(void)
 {
     test_t8110_nsid_validation();
@@ -543,6 +711,8 @@ int main(void)
     test_map_unmap_bounds();
     test_retain_bypass_remove();
     test_v24_bypass_fallback_and_four_level();
+    test_params3_asymmetric_and_bypass_width();
+    test_four_level_iommu_ops_and_rollback();
     return 0;
 }
 '''

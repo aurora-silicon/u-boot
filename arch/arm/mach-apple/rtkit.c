@@ -329,7 +329,7 @@ int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout)
  * a short window; not every coprocessor sends it.
  */
 static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
-				  int nendpoints)
+				  int nendpoints, u32 system_eps)
 {
 	static const u8 order[] = {
 		APPLE_RTKIT_EP_DEBUG, APPLE_RTKIT_EP_CRASHLOG, APPLE_RTKIT_EP_SYSLOG,
@@ -339,6 +339,8 @@ static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
 	int i, j, ret;
 
 	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		if (!(system_eps & BIT(order[i])))
+			continue;
 		for (j = 0; j < nendpoints && endpoints[j] != order[i]; j++)
 			;
 		if (j == nendpoints)
@@ -509,7 +511,8 @@ wait_epmap:
 
 	if (of_machine_is_compatible("apple,t6050") ||
 	    of_machine_is_compatible("apple,t8152"))
-		return apple_rtkit_boot_t6050(rtk, endpoints, nendpoints);
+		return apple_rtkit_boot_t6050(rtk, endpoints, nendpoints,
+					      system_eps);
 
 	for (i = 0; i < nendpoints; i++) {
 		/*

@@ -58,6 +58,9 @@ struct apple_mtp_kbd_priv {
  */
 #define DCHID_CHANNEL_CMD	0x11
 #define DCHID_CHANNEL_REPORT	0x12
+#define DCHID_CHANNEL_REPORT_TS	0x14
+#define DCHID_TS_SIZE		8
+#define DCHID_FLAGS_GROUP	(3 << 6)
 #define DCHID_IFACE_COMM	0
 #define DCHID_MAX_PKT		(0xffff + 4)
 
@@ -264,7 +267,9 @@ static int apple_mtp_kbd_check_announce(struct input_config *input,
 	struct apple_mtp_kbd_priv *priv = dev_get_priv(dev);
 	const struct dchid_subhdr *sub = (const void *)priv->pkt;
 	u16 length = le16_to_cpu(hdr->length);
+	u16 offset = sizeof(*sub);
 	u16 plen;
+	u8 *payload;
 	int ret;
 
 	ret = dockchannel_read(dev, priv->pkt, length + 4);
@@ -280,23 +285,33 @@ static int apple_mtp_kbd_check_announce(struct input_config *input,
 			return apple_mtp_kbd_handoff_error(priv, -EBADMSG);
 		return 0;
 	}
-	if (hdr->channel != DCHID_CHANNEL_REPORT)
+	/*
+	 * Timestamped reports insert an 8-byte timestamp after the subheader.
+	 * It is covered by the checksum but excluded from sub->length.
+	 */
+	if (hdr->channel == DCHID_CHANNEL_REPORT_TS)
+		offset += DCHID_TS_SIZE;
+	else if (hdr->channel != DCHID_CHANNEL_REPORT)
 		return 0;
-	if (length < sizeof(*sub))
+	if (length < offset)
 		return priv->j713 ? apple_mtp_kbd_handoff_error(priv, -EBADMSG) : 0;
 
 	plen = le16_to_cpu(sub->length);
-	if (plen + sizeof(*sub) > length)
+	if (plen > length - offset)
 		return priv->j713 ? apple_mtp_kbd_handoff_error(priv, -EBADMSG) : 0;
 
+	if (hdr->channel == DCHID_CHANNEL_REPORT_TS &&
+	    (sub->flags & DCHID_FLAGS_GROUP))
+		return 0;
+	payload = priv->pkt + offset;
 	if (hdr->iface == DCHID_IFACE_COMM) {
 		/* Linux must see discovery followed by the keyboard's original READY.
 		 * Enabling an already enabled interface need not emit READY again.
 		 */
-		if (plen && (priv->pkt[sizeof(*sub)] == DCHID_EVENT_INIT ||
-		    (priv->j713 && plen >= 2 &&
-		     priv->pkt[sizeof(*sub)] == DCHID_EVENT_READY &&
-		     priv->pkt[sizeof(*sub) + 1] == priv->kbd_iface))) {
+		if (plen && (payload[0] == DCHID_EVENT_INIT ||
+			     (priv->j713 && plen >= 2 &&
+			      payload[0] == DCHID_EVENT_READY &&
+			      payload[1] == priv->kbd_iface))) {
 			u32 need = sizeof(*hdr) + length + 4;
 
 			if (!IS_ALIGNED(need, sizeof(u32))) {
@@ -317,15 +332,14 @@ static int apple_mtp_kbd_check_announce(struct input_config *input,
 			}
 		}
 		if (priv->helper)
-			dchid_handle_event(dev, priv->pkt + sizeof(*sub), plen);
+			dchid_handle_event(dev, payload, plen);
 		return 0;
 	}
 
 	if (!priv->helper || hdr->iface != priv->kbd_iface)
 		return 0;
 
-	return apple_kbd_handle_report(input, &priv->kbd,
-				       priv->pkt + sizeof(*sub), plen);
+	return apple_kbd_handle_report(input, &priv->kbd, payload, plen);
 }
 
 static int apple_mtp_kbd_check(struct input_config *input)

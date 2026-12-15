@@ -104,10 +104,11 @@ static int mbox_recv(struct mbox_chan *chan, void *data, ulong timeout)
 	return 0;
 }
 
+static const char *machine_compat;
+
 static bool of_machine_is_compatible(const char *compat)
 {
-	(void)compat;
-	return false;
+	return machine_compat && !strcmp(machine_compat, compat);
 }
 
 static void *memalign(size_t alignment, size_t size)
@@ -206,6 +207,44 @@ static void test_inverted_hello_version_range(void)
 	apple_rtkit_free(rtk);
 }
 
+static void test_t6050_sys_ep_mask(void)
+{
+	struct mbox_chan chan = { 0 };
+	struct apple_rtkit *rtk = apple_rtkit_init(&chan, NULL, NULL, NULL);
+
+	assert(rtk);
+	machine_compat = "apple,t6050";
+
+	/* Full mask starts debug, crashlog, syslog, ioreport, oslog in order. */
+	reset_mbox();
+	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_epmap(0, 0x51f, true), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+	assert(apple_rtkit_boot(rtk) == 0);
+	/* INIT + HELLO_REPLY + EPMAP_REPLY + 5 STARTEP + SET_AP_PWR_STATE(ON) */
+	assert(tx_count == 9);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[3].msg0) == APPLE_RTKIT_EP_DEBUG);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[4].msg0) == APPLE_RTKIT_EP_CRASHLOG);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[5].msg0) == APPLE_RTKIT_EP_SYSLOG);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[6].msg0) == APPLE_RTKIT_EP_IOREPORT);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[7].msg0) == APPLE_RTKIT_EP_OSLOG);
+
+	/* Retained MTP mask suppresses debug, syslog, and tracekit. */
+	reset_mbox();
+	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_epmap(0, 0x51f, true), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+	assert(apple_rtkit_boot_with_sys_ep_mask(rtk, ~(u32)(BIT(2) | BIT(3) | BIT(10))) == 0);
+	/* INIT + HELLO_REPLY + EPMAP_REPLY + 3 STARTEP + SET_AP_PWR_STATE(ON) */
+	assert(tx_count == 7);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[3].msg0) == APPLE_RTKIT_EP_CRASHLOG);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[4].msg0) == APPLE_RTKIT_EP_IOREPORT);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[5].msg0) == APPLE_RTKIT_EP_OSLOG);
+
+	machine_compat = NULL;
+	apple_rtkit_free(rtk);
+}
+
 static void test_free_null(void)
 {
 	apple_rtkit_free(NULL);
@@ -216,6 +255,7 @@ int main(void)
 	test_valid_boot();
 	test_epmap_overflow_and_duplicate_base();
 	test_inverted_hello_version_range();
+	test_t6050_sys_ep_mask();
 	test_free_null();
 	printf("PASS\n");
 	return 0;

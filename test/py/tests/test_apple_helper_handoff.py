@@ -22,6 +22,8 @@ def test_helper_reserves_live_buffers(tmp_path):
 #include "libfdt.h"
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef uint64_t phys_addr_t;
+#define SZ_16K 16384
 #define REG_CPU_CTRL 0x44
 #define REG_CPU_CTRL_RUN 0x10
 #define RTKIT_HELPER_MAX_BUFS 8
@@ -44,7 +46,9 @@ static u32 ctrl;
 static int bypass_error;
 static struct rtkit_helper_priv *dev_get_priv(struct udevice *dev) { return &priv; }
 static u32 readl(void *addr) { return ctrl; }
-static int apple_dart_retain_bypass(void *dart) { return bypass_error; }
+static int apple_dart_retain_session(void *dart) { return bypass_error; }
+static int apple_dart_get_pt_pages(void *dart, phys_addr_t *pages, int max_pages)
+{ (void)dart; (void)pages; (void)max_pages; return 0; }
 static int apple_rtkit_get_buffers(void *rtk, struct apple_rtkit_buffer *buffers, size_t count)
 {
  assert(count >= 3);
@@ -57,6 +61,16 @@ static int apple_rtkit_get_buffers(void *rtk, struct apple_rtkit_buffer *buffers
 }
 static int rtkit_helper_fdt_node(void *blob, struct udevice *dev)
 { return fdt_path_offset(blob, "/mtp"); }
+typedef int ofnode;
+static ofnode dev_ofnode(struct udevice *dev) { return 1; }
+static ofnode apple_mtp_input(ofnode helper) { return helper == 1 ? 2 : 0; }
+static bool ofnode_valid(ofnode node) { return node > 0; }
+static int ofnode_get_path(ofnode node, char *buf, int buflen)
+{
+ if (node != 2 || buflen <= (int)strlen("/fifo/input")) return -ENOSPC;
+ strcpy(buf, "/fifo/input");
+ return 0;
+}
 static void dev_or_flags(struct udevice *dev, int flags) { dev->flags |= flags; }
 static struct udevice *active_dev;
 static char driver_tag;
@@ -86,6 +100,9 @@ int main(void)
   active_dev = &dev; stops = 0;
   assert(!fdt_create_empty_tree(blob, sizeof(blob)));
   if (fault != 5) assert(fdt_add_subnode(blob, 0, "mtp") >= 0);
+  int fifo = fdt_add_subnode(blob, 0, "fifo");
+  assert(fifo >= 0);
+  assert(fdt_add_subnode(blob, fifo, "input") >= 0);
   int resv = fdt_add_subnode(blob, 0, "reserved-memory");
   assert(resv >= 0);
   assert(!fdt_setprop_u32(blob, resv, "#address-cells", 2));
@@ -110,6 +127,10 @@ int main(void)
     const char *status = fdt_getprop(blob, mtp, "status", NULL);
     assert(status && !strcmp(status, "disabled"));
    }
+   int inp = fdt_path_offset(blob, "/fifo/input");
+   assert(inp >= 0);
+   const char *istatus = fdt_getprop(blob, inp, "status", NULL);
+   assert(istatus && !strcmp(istatus, "disabled"));
   } else {
    assert(!result && priv.handoff_published && (dev.flags & DM_FLAG_LEAVE_PD_ON));
    assert(fdt_num_mem_rsv(blob) == 0);
@@ -328,8 +349,9 @@ def test_helper_stopped_poll_and_frozen_inventory(tmp_path):
 #include <string.h>
 #include <errno.h>
 typedef uint64_t u64;typedef uint32_t u32;typedef unsigned long ulong;
-typedef uint64_t fdt_size_t;typedef uint64_t fdt_addr_t;
+typedef uint64_t fdt_size_t;typedef uint64_t fdt_addr_t;typedef uint64_t phys_addr_t;
 #define SZ_16K 16384
+#define LMB_NOOVERWRITE 1
 #define ALIGN(v,a) (((v)+(a)-1)&~((a)-1))
 #define ALIGN_DOWN(v,a) ((v)&~((a)-1))
 #define FDT_ADDR_T_NONE UINT64_MAX
@@ -339,7 +361,7 @@ typedef uint64_t fdt_size_t;typedef uint64_t fdt_addr_t;
 #define dev_err(...) ((void)0)
 struct rtkit_helper_buf {u64 dva;size_t size;};
 struct rtkit_helper_priv {
- void *rtk;bool handoff_published,input_ready,sram_stolen;int nbufs;
+ void *rtk,*dart;u64 dma_end;bool handoff_published,input_ready,sram_stolen;int nbufs;
  struct rtkit_helper_buf bufs[8];
 };
 struct udevice {struct rtkit_helper_priv *priv;bool active;u32 flags;};
@@ -348,6 +370,10 @@ static unsigned allocs,polls,sram_reads;static unsigned char arena[65536];
 static void *dev_get_priv(struct udevice *d){return d->priv;}
 static bool device_active(struct udevice *d){return d->active;}
 static u32 dev_get_flags(struct udevice *d){return d->flags;}
+static bool apple_dart_is_bypass(void *d){(void)d;return true;}
+static int apple_dart_map_identity(void *d,phys_addr_t pa,size_t sz){(void)d;(void)pa;(void)sz;return 0;}
+static long lmb_free(phys_addr_t b,size_t s,int f){(void)b;(void)s;(void)f;return 0;}
+static void free(void *p){(void)p;}
 static int apple_rtkit_poll(void *rtk,ulong timeout){assert(rtk==(void *)1&&timeout==0);polls++;return 0;}
 static bool rtkit_helper_uses_dram(struct udevice *d){(void)d;return true;}
 static void *rtkit_helper_alloc(struct rtkit_helper_priv *p,size_t size){(void)p;assert(size<=sizeof(arena));allocs++;return arena;}
@@ -409,6 +435,7 @@ static int retention_error,stops,frees,panics;static bool j713=true,j613;
 static jmp_buf boundary;
 static void *dev_get_priv(struct udevice *d) { return d->priv; }
 static int apple_dart_retain_bypass(void *d) { assert(d);return retention_error; }
+static int apple_dart_retain_session(void *d) { assert(d);return retention_error; }
 static bool rtkit_helper_j713_handoff(struct udevice *d) { assert(d);return j713; }
 static bool rtkit_helper_inventory_handoff(struct udevice *d) { assert(d);return j613; }
 static void apple_rtkit_free(void *r) { assert(r);frees++; }
@@ -475,6 +502,7 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
     cap = text.index('static bool rtkit_helper_dram_capable(')
+    ret_fn = text.index('bool apple_rtkit_helper_retained(')
     start = text.index('bool apple_rtkit_helper_allowed(')
     end = text.index('\n}', start) + 2
     unit = r'''
@@ -484,10 +512,12 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
 typedef int ofnode;
 struct ofnode_phandle_args { int node, args_count; unsigned int args[5]; };
 static bool enabled, halted, disabled, owned;
-static int streams = 1, cells = 1, sid = 1, error;
+static int streams = 1, cells = 1, sid = 1, second_node = 42, error;
 static bool rtkit_helper_os_owned(ofnode n) { (void)n; return owned; }
 static bool apple_mtp_halted_for_os(void) { return halted; }
+static bool of_machine_is_compatible(const char *c) { (void)c; return false; }
 static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
+static bool ofnode_equal(ofnode a, ofnode b) { return a == b; }
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
                                          const char *keys, int count) {
     assert(node && !strcmp(name, "iommus"));
@@ -497,10 +527,10 @@ static int ofnode_count_phandle_with_args(ofnode node, const char *name,
 static int ofnode_parse_phandle_with_args(ofnode n, const char *name,
                                           const char *keys, int count, int i,
                                           struct ofnode_phandle_args *args) {
-    assert(ofnode_count_phandle_with_args(n, name, keys, count) == 1 && !i);
-    args->node = 42;
+    assert(i >= 0 && i < ofnode_count_phandle_with_args(n, name, keys, count));
+    args->node = i ? second_node : 42;
     args->args_count = cells;
-    args->args[0] = sid;
+    args->args[0] = i ? (unsigned int)i : (unsigned int)sid;
     return error;
 }
 #define CONFIG_APPLE_MTP_KEYB 1
@@ -509,21 +539,35 @@ static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
     if (!strcmp(compat, "apple,mtp"))
         return node != 0;
     return (node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4")) ||
-           (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4"));
+           (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4")) ||
+           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4"));
 }
-''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[start:end] + r'''
+''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[ret_fn:text.index('\n}', ret_fn) + 2] + '\n' + text[start:end] + r'''
 int main(void) {
     assert(!apple_rtkit_helper_allowed(1));
     assert(!apple_rtkit_helper_allowed(3));
+    assert(!apple_rtkit_helper_allowed(4));
     enabled = true;
     assert(apple_rtkit_helper_allowed(0));
     for (streams = -1; streams <= 2; streams++)
         assert(apple_rtkit_helper_allowed(2) == (streams == 1));
+    /* Retained multi-stream helpers on one DART (e.g. T6050) are allowed. */
+    streams = 2;
+    sid = 0;
+    assert(apple_rtkit_helper_allowed(4));
+    assert(!apple_rtkit_helper_allowed(3));
+    second_node = 99;
+    assert(!apple_rtkit_helper_allowed(4));
+    second_node = 42;
+    cells = 5;
+    assert(!apple_rtkit_helper_allowed(4));
+    cells = 1;
     streams = 1;
     sid = 0;
     assert(!apple_rtkit_helper_allowed(2));
     assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(3));
+    assert(apple_rtkit_helper_allowed(4));
     sid = 2;
     assert(!apple_rtkit_helper_allowed(2));
     sid = 1;
@@ -579,6 +623,8 @@ static const struct row rows[] = {
     { "apple,j616s", "apple,t6041-rtk-helper-asc4", true, true },
     { "apple,j614c", "apple,t6041-rtk-helper-asc4", true, true },
     { "apple,j616c", "apple,t6041-rtk-helper-asc4", true, true },
+    { "apple,k114s", "apple,t6050-rtk-helper-asc4", true, true },
+    { "apple,j775c", "apple,t6050-rtk-helper-asc4", false, true },
     /* Desktops: the node is there, disabled. */
     { "apple,j773s", "apple,t6041-rtk-helper-asc4", false, true },
     { "apple,j575c", "apple,t6041-rtk-helper-asc4", false, true },
@@ -712,6 +758,155 @@ int main(void)
 }
 '''
     c, binary = tmp_path / 'dma_window.c', tmp_path / 'dma_window'
+    c.write_text(unit)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_helper_probe_failure_releases_bypass(tmp_path):
+    """A failed retained-helper probe must release the DART bypass hold."""
+    repo = Path(__file__).resolve().parents[3]
+    text = (repo / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
+    start = text.index('static int rtkit_helper_probe(')
+    production = text[start:text.index('static void rtkit_helper_stop(', start)]
+    unit = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+#define REG_CPU_CTRL 0x0044
+#define REG_CPU_CTRL_RUN BIT(4)
+#define APPLE_RTKIT_PWR_STATE_ON 0x220
+struct mbox_chan { int id; };
+struct apple_rtkit { int dummy; };
+struct udevice { void *priv; };
+struct rtkit_helper_priv {
+    void *asc;
+    struct mbox_chan chan;
+    struct apple_rtkit *rtk;
+    struct udevice *dart;
+};
+static u32 fake_asc[0x20];
+static struct udevice fake_dart;
+static struct apple_rtkit fake_rtk;
+static int boot_rc, ap_rc, retained, released, freed;
+static struct rtkit_helper_priv *dev_get_priv(struct udevice *d) { return d->priv; }
+static void *dev_read_addr_ptr(struct udevice *d) { (void)d; return fake_asc; }
+static int mbox_get_by_index(struct udevice *d, int i, struct mbox_chan *c)
+{ (void)d; (void)i; c->id = 1; return 0; }
+static bool rtkit_helper_uses_dram(struct udevice *d) { (void)d; return true; }
+static bool rtkit_helper_j713_handoff(struct udevice *d) { (void)d; return true; }
+static bool rtkit_helper_inventory_handoff(struct udevice *d) { (void)d; return false; }
+static void rtkit_helper_read_dma_window(struct udevice *d)
+{ ((struct rtkit_helper_priv *)d->priv)->dart = &fake_dart; }
+static int apple_dart_retain_session(struct udevice *d)
+{ assert(d == &fake_dart); retained++; return 0; }
+static void apple_dart_release_bypass(struct udevice *d)
+{ if (d == &fake_dart) released++; }
+static u32 readl(void *addr) { return *(volatile u32 *)addr; }
+static void writel(u32 v, void *addr) { *(volatile u32 *)addr = v; }
+static struct apple_rtkit *apple_rtkit_init(struct mbox_chan *c, void *ck,
+                                            void *s, void *d)
+{ (void)c; (void)ck; (void)s; (void)d; return &fake_rtk; }
+static void shmem_setup(void) {}
+static void shmem_destroy(void) {}
+static int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *r, u32 mask)
+{ (void)r; (void)mask; return boot_rc; }
+static int apple_rtkit_boot(struct apple_rtkit *r) { (void)r; return 0; }
+static int apple_rtkit_set_ap_power(struct apple_rtkit *r, int p)
+{ (void)r; (void)p; return ap_rc; }
+static void apple_rtkit_free(struct apple_rtkit *r) { assert(r == &fake_rtk); freed++; }
+''' + production + r'''
+int main(void)
+{
+    struct rtkit_helper_priv priv;
+    struct udevice dev = { .priv = &priv };
+
+    /* Boot failure must stop ASC, free RTKit, and release DART bypass. */
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    retained = released = freed = 0;
+    boot_rc = -ETIMEDOUT; ap_rc = 0;
+    assert(rtkit_helper_probe(&dev) == -ETIMEDOUT);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(retained == 1 && released == 1 && freed == 1 && !priv.rtk);
+
+    /* AP power failure must also release DART bypass. */
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    retained = released = freed = 0;
+    boot_rc = 0; ap_rc = -EIO;
+    assert(rtkit_helper_probe(&dev) == -EIO);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(retained == 1 && released == 1 && freed == 1 && !priv.rtk);
+
+    return 0;
+}
+'''
+    c, binary = tmp_path / 'probe_fail.c', tmp_path / 'probe_fail'
+    c.write_text(unit)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_mtp_keyboard_enabled_by_dt(tmp_path):
+    repo = Path(__file__).resolve().parents[3]
+    text = (repo / 'arch/arm/mach-apple/board.c').read_text()
+    start = text.index('static bool apple_mtp_keyboard_enabled(void)')
+    end = text.index('\n}', start) + 2
+    production = text[start:end]
+
+    unit = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+
+typedef int ofnode;
+static bool mtp_present, mtp_enabled, mtp_allowed, input_valid;
+
+static bool ofnode_valid(ofnode n) { return n > 0; }
+static bool ofnode_is_enabled(ofnode n) { return n == 1 && mtp_enabled; }
+static bool apple_rtkit_helper_allowed(ofnode n) { return n == 1 && mtp_allowed; }
+static ofnode apple_mtp_input(ofnode n) { return (n == 1 && input_valid) ? 2 : 0; }
+
+#define ofnode_for_each_compatible_node(node, compat) \
+    for ((node) = (mtp_present && !strcmp((compat), "apple,mtp")) ? 1 : 0; \
+         (node); (node) = 0)
+''' + production + r'''
+int main(void)
+{
+    /* Enabled, allowed helper wired to enabled keyboard transport -> true. */
+    mtp_present = true; mtp_enabled = true; mtp_allowed = true; input_valid = true;
+    assert(apple_mtp_keyboard_enabled());
+
+    /* Desktop with disabled MTP (e.g. T6050/T6040/T8132 desktop) -> false. */
+    mtp_present = true; mtp_enabled = false; mtp_allowed = true; input_valid = true;
+    assert(!apple_mtp_keyboard_enabled());
+
+    /* Disallowed helper (OS-owned / halted handoff) -> false. */
+    mtp_present = true; mtp_enabled = true; mtp_allowed = false; input_valid = true;
+    assert(!apple_mtp_keyboard_enabled());
+
+    /* Enabled helper without an enabled DockChannel keyboard child -> false. */
+    mtp_present = true; mtp_enabled = true; mtp_allowed = true; input_valid = false;
+    assert(!apple_mtp_keyboard_enabled());
+
+    /* No apple,mtp node at all (e.g. T8152) -> false. */
+    mtp_present = false; mtp_enabled = true; mtp_allowed = true; input_valid = true;
+    assert(!apple_mtp_keyboard_enabled());
+
+    return 0;
+}
+'''
+    c, binary = tmp_path / 'mtp_kbd_en.c', tmp_path / 'mtp_kbd_en'
     c.write_text(unit)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=undefined', '-fno-sanitize-recover=all',

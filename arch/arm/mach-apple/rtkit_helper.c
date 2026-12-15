@@ -94,7 +94,8 @@ static bool rtkit_helper_inventory_handoff(struct udevice *dev)
 static bool rtkit_helper_dram_capable(ofnode node)
 {
 	return ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
-	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
+	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
 }
 
 static bool rtkit_helper_uses_dram(struct udevice *dev)
@@ -113,7 +114,8 @@ bool apple_rtkit_helper_retained(ofnode node)
 {
 	return (of_machine_is_compatible("apple,j713") &&
 		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
-	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4");
+	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
+	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
 }
 
 static bool rtkit_helper_j713_handoff(struct udevice *dev)
@@ -214,6 +216,22 @@ static int shmem_setup(void *cookie, struct apple_rtkit_buffer *buf) {
 				   (ulong)buf->buffer + ALIGN(buf->size, SZ_16K));
 		buf->dva = map_to_sysmem(buf->buffer);
 
+		if (priv->dart && !apple_dart_is_bypass(priv->dart)) {
+			int ret = apple_dart_map_identity(priv->dart, buf->dva,
+							  ALIGN(buf->size, SZ_16K));
+			if (ret) {
+				if (priv->dma_end)
+					lmb_free(buf->dva,
+						 ALIGN(buf->size, SZ_16K),
+						 LMB_NOOVERWRITE);
+				else
+					free(buf->buffer);
+				buf->buffer = NULL;
+				buf->dva = 0;
+				return ret;
+			}
+		}
+
 		/* An untracked buffer rules out a live handoff. */
 		if (priv->nbufs < RTKIT_HELPER_MAX_BUFS) {
 			priv->bufs[priv->nbufs].dva = buf->dva;
@@ -286,7 +304,9 @@ static bool rtkit_helper_os_owned(ofnode node)
 bool apple_rtkit_helper_allowed(ofnode node)
 {
 	bool dram = rtkit_helper_dram_capable(node);
-	struct ofnode_phandle_args args;
+	bool retained = apple_rtkit_helper_retained(node);
+	struct ofnode_phandle_args args, next;
+	int count, i;
 
 	if ((dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) || rtkit_helper_os_owned(node))
 		return false;
@@ -294,13 +314,30 @@ bool apple_rtkit_helper_allowed(ofnode node)
 		return true;
 
 	/* Starting a second epoch can lose Linux input until the next boot. */
-	if (apple_mtp_halted_for_os() ||
-	    ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0) != 1 ||
-	    ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
+	if (apple_mtp_halted_for_os())
+		return false;
+	count = ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0);
+	if (count < 1 || (count > 1 && !(retained && dram)))
+		return false;
+	if (ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
 	    (args.args_count != 1 && args.args_count != 5) ||
 	    !ofnode_is_enabled(args.node))
 		return false;
 
+	if (count > 1) {
+		if (args.args_count != 1)
+			return false;
+		/* Every stream must share one enabled DART left in bypass. */
+		for (i = 1; i < count; i++) {
+			if (ofnode_parse_phandle_with_args(node, "iommus",
+							   "#iommu-cells", 0, i,
+							   &next) ||
+			    next.args_count != 1 ||
+			    !ofnode_equal(next.node, args.node))
+				return false;
+		}
+		return true;
+	}
 	/*
 	 * A single specifier need not mean stream 1. The generic live
 	 * handoff uses zero to mean no inherited stream. Only helpers
@@ -333,10 +370,10 @@ static int rtkit_helper_probe(struct udevice *dev)
 		rtkit_helper_read_dma_window(dev);
 
 	/* Checked before the start: this firmware cannot be started twice. */
-	if (device_is_compatible(dev, "apple,t6041-rtk-helper-asc4")) {
-		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
+	if (rtkit_helper_j713_handoff(dev)) {
+		ret = priv->dart ? apple_dart_retain_session(priv->dart) : -ENODEV;
 		if (ret) {
-			printf("T6041: MTP DART bypass unavailable (%d)\n", ret);
+			printf("MTP: DART retention unavailable (%d)\n", ret);
 			return ret;
 		}
 	}
@@ -375,6 +412,7 @@ err_stop:
 	if (priv->rtk)
 		apple_rtkit_free(priv->rtk);
 	priv->rtk = NULL;
+	apple_dart_release_bypass(priv->dart);
 	return ret;
 }
 
@@ -408,7 +446,9 @@ static int rtkit_helper_remove(struct udevice *dev)
 	 * transport is torn down.
 	 */
 	if (priv->handoff_published) {
-		int ret = apple_dart_retain_bypass(priv->dart);
+		int ret = rtkit_helper_j713_handoff(dev) ?
+			apple_dart_retain_session(priv->dart) :
+			apple_dart_retain_bypass(priv->dart);
 
 		/* A published J713 inventory already promises a running session.
 		 * Removal errors alone cannot stop EFI/booti from entering Linux. */
@@ -489,13 +529,14 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 	fdt64_t reg[2];
 	fdt32_t regions[RTKIT_HELPER_MAX_BUFS], inventory[4 * 5];
 	struct apple_rtkit_buffer buffers[4];
-	int nbufs;
+	phys_addr_t pt_pages[16];
+	int nbufs, npt;
 
 	if (!priv->input_ready || !priv->rtk || !priv->dart ||
 	    priv->nbufs > RTKIT_HELPER_MAX_BUFS ||
 	    !(readl(priv->asc + REG_CPU_CTRL) & REG_CPU_CTRL_RUN))
 		return -ENODEV;
-	ret = apple_dart_retain_bypass(priv->dart);
+	ret = apple_dart_retain_session(priv->dart);
 	if (ret)
 		return ret;
 
@@ -520,6 +561,25 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 		inventory[5 * i + 4] = cpu_to_fdt32(b->is_mapped);
 	}
 
+	npt = apple_dart_get_pt_pages(priv->dart, pt_pages, ARRAY_SIZE(pt_pages));
+	if (npt < 0)
+		return npt;
+	u32 mtp_phandle = 0;
+
+	if (npt > 0) {
+		node = rtkit_helper_fdt_node(blob, dev);
+		if (node < 0)
+			return node;
+		mtp_phandle = fdt_get_phandle(blob, node);
+		if (!mtp_phandle) {
+			ret = fdt_generate_phandle(blob, &mtp_phandle);
+			ret = ret ?: fdt_setprop_u32(blob, node, "phandle",
+						     mtp_phandle);
+			if (ret)
+				return ret;
+		}
+	}
+
 	for (int i = 0; i < priv->nbufs; i++) {
 		/* EFI consumes no-map reserved-memory nodes as reserved memory;
 		 * Linux retains the same explicit ownership record after EFI boot. */
@@ -534,6 +594,12 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 		reg[1] = cpu_to_fdt64(priv->bufs[i].size);
 		ret = fdt_setprop(blob, sub, "reg", reg, sizeof(reg));
 		ret = ret ?: fdt_setprop_empty(blob, sub, "no-map");
+		if (!ret && mtp_phandle) {
+			ret = fdt_setprop_u32(blob, sub, "iommu-addresses",
+					      mtp_phandle);
+			ret = ret ?: fdt_appendprop(blob, sub, "iommu-addresses",
+						    reg, sizeof(reg));
+		}
 		if (ret)
 			return ret;
 		u32 phandle = fdt_get_phandle(blob, sub);
@@ -545,6 +611,22 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 				return ret;
 		}
 		regions[i] = cpu_to_fdt32(phandle);
+	}
+	for (int i = 0; i < npt; i++) {
+		snprintf(name, sizeof(name), "mtp-dart-pt@%llx",
+			 (unsigned long long)pt_pages[i]);
+		resv = fdt_path_offset(blob, "/reserved-memory");
+		sub = fdt_subnode_offset(blob, resv, name);
+		if (sub == -FDT_ERR_NOTFOUND)
+			sub = fdt_add_subnode(blob, resv, name);
+		if (sub < 0)
+			return sub;
+		reg[0] = cpu_to_fdt64(pt_pages[i]);
+		reg[1] = cpu_to_fdt64(SZ_16K);
+		ret = fdt_setprop(blob, sub, "reg", reg, sizeof(reg));
+		ret = ret ?: fdt_setprop_empty(blob, sub, "no-map");
+		if (ret)
+			return ret;
 	}
 	node = rtkit_helper_fdt_node(blob, dev);
 	if (node < 0)
@@ -576,7 +658,9 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 static void rtkit_helper_fdt_disable_j713(struct udevice *dev, void *blob)
 {
 	int node = rtkit_helper_fdt_node(blob, dev);
-	int input;
+	ofnode hid = apple_mtp_input(dev_ofnode(dev));
+	int input = -FDT_ERR_NOTFOUND;
+	char path[256];
 
 	if (node >= 0) {
 		fdt_delprop(blob, node, "linux-enablement-mac,rtkit-inherited");
@@ -585,12 +669,15 @@ static void rtkit_helper_fdt_disable_j713(struct udevice *dev, void *blob)
 		if (fdt_setprop_string(blob, node, "status", "disabled"))
 			fdt_nop_node(blob, node); /* No space needed for the fallback. */
 	}
-	input = fdt_path_offset(blob, "keyboard");
-	if (input >= 0) {
-		input = fdt_parent_offset(blob, input);
-		if (input > 0 && fdt_setprop_string(blob, input, "status", "disabled"))
-			fdt_nop_node(blob, input);
+	if (ofnode_valid(hid) && !ofnode_get_path(hid, path, sizeof(path)))
+		input = fdt_path_offset(blob, path);
+	if (input < 0) {
+		input = fdt_path_offset(blob, "keyboard");
+		if (input >= 0)
+			input = fdt_parent_offset(blob, input);
 	}
+	if (input > 0 && fdt_setprop_string(blob, input, "status", "disabled"))
+		fdt_nop_node(blob, input);
 }
 
 /*

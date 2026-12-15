@@ -7,6 +7,7 @@
 #include <keyboard.h>
 #include <spi.h>
 #include <stdio_dev.h>
+#include <asm/byteorder.h>
 #include <asm-generic/gpio.h>
 #include <linux/delay.h>
 #include <linux/input.h>
@@ -50,7 +51,7 @@ static int apple_spi_kbd_check(struct input_config *input)
 	struct apple_spi_kbd_priv *priv = dev_get_priv(dev);
 	struct apple_spi_kbd_packet packet;
 	struct apple_spi_kbd_msg *msg;
-	struct apple_spi_kbd_report *report;
+	u16 offset, len, cmdlen;
 	int ret;
 
 	memset(&packet, 0, sizeof(packet));
@@ -84,10 +85,15 @@ static int apple_spi_kbd_check(struct input_config *input)
 	udelay(250);
 
 	msg = (struct apple_spi_kbd_msg *)packet.data;
-	report = (struct apple_spi_kbd_report *)msg->data;
+	offset = le16_to_cpu(packet.offset);
+	len = le16_to_cpu(packet.len);
+	cmdlen = le16_to_cpu(msg->cmdlen);
 	if (packet.flags == PACKET_READ && packet.device == KBD_DEVICE &&
-	    msg->type == MSG_REPORT && msg->device == KBD_DEVICE)
-		return apple_kbd_handle_report(input, &priv->kbd, msg->data, msg->cmdlen);
+	    offset == 0 && len >= sizeof(*msg) && len <= sizeof(packet.data) &&
+	    msg->type == MSG_REPORT && msg->device == KBD_DEVICE &&
+	    cmdlen <= len - sizeof(*msg))
+		return apple_kbd_handle_report(input, &priv->kbd, msg->data,
+					       cmdlen);
 
 	return 0;
 
@@ -125,10 +131,21 @@ static int apple_spi_kbd_probe(struct udevice *dev)
 
 	input->dev = dev;
 	input->read_keys = apple_spi_kbd_check;
-	input_add_tables(input, false);
+	ret = input_add_tables(input, false);
+	if (ret)
+		goto err_gpio;
 	strcpy(sdev->name, "spikbd");
 
-	return input_stdio_register(sdev);
+	ret = input_stdio_register(sdev);
+	if (ret)
+		goto err_gpio;
+
+	return 0;
+
+err_gpio:
+	dm_gpio_set_value(&priv->enable, 0);
+	dm_gpio_free(dev, &priv->enable);
+	return ret;
 }
 
 static const struct keyboard_ops apple_spi_kbd_ops = {

@@ -106,14 +106,12 @@ static bool rtkit_helper_uses_dram(struct udevice *dev)
 
 /*
  * The retained form: Linux consumes the initialized session without owning
- * its RTKit epoch. Every T6040/T6041 MTP gets it (both are apple,t6041-mtp,
- * and Linux keys its adoption on that compatible, not on the board); the
- * T8132 MTP only on the J713.
+ * its RTKit epoch. Every T8132, T6040/T6041, and T6050 laptop MTP gets it
+ * by compatible (desktops leave the MTP node disabled).
  */
 bool apple_rtkit_helper_retained(ofnode node)
 {
-	return (of_machine_is_compatible("apple,j713") &&
-		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
+	return ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4") ||
 	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
 	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
 }

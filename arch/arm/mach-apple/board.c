@@ -1786,6 +1786,19 @@ static void apple_typec_late_init(void)
 		env_set("preboot", "");
 }
 
+/* True when an enabled, allowed MTP helper drives an enabled keyboard transport. */
+static bool apple_mtp_keyboard_enabled(void)
+{
+	ofnode node;
+
+	ofnode_for_each_compatible_node(node, "apple,mtp")
+		if (ofnode_is_enabled(node) &&
+		    apple_rtkit_helper_allowed(node) &&
+		    ofnode_valid(apple_mtp_input(node)))
+			return true;
+	return false;
+}
+
 int board_late_init(void)
 {
 	bool start_keyboard = true;
@@ -1804,14 +1817,13 @@ int board_late_init(void)
 		start_keyboard = !ret;
 		if (ret)
 			printf("MTP: input unavailable (%d); continuing boot\n", ret);
-	} else if (of_machine_is_compatible("apple,t6040") ||
-		   of_machine_is_compatible("apple,t6041") ||
-		   of_machine_is_compatible("apple,t8152")) {
+	} else {
 		/*
-		 * No retained handoff: desktops without an enabled MTP, and
-		 * T8152 whose MTP stays with Linux.
+		 * Only run "mtpkbd start" when an enabled, allowed MTP helper
+		 * is wired to an enabled DockChannel keyboard transport.
 		 */
-		start_keyboard = false;
+		start_keyboard = IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
+				 apple_mtp_keyboard_enabled();
 	}
 	/* A helper the OS adopts running is started for U-Boot's keyboard too. */
 	if (apple_rtkit_helper_any_keeps_running() ||

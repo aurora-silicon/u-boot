@@ -828,3 +828,60 @@ int main(void)
                     '-fsanitize=undefined', '-fno-sanitize-recover=all',
                     str(c), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_mtp_keyboard_enabled_by_dt(tmp_path):
+    repo = Path(__file__).resolve().parents[3]
+    text = (repo / 'arch/arm/mach-apple/board.c').read_text()
+    start = text.index('static bool apple_mtp_keyboard_enabled(void)')
+    end = text.index('\n}', start) + 2
+    production = text[start:end]
+
+    unit = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+
+typedef int ofnode;
+static bool mtp_present, mtp_enabled, mtp_allowed, input_valid;
+
+static bool ofnode_valid(ofnode n) { return n > 0; }
+static bool ofnode_is_enabled(ofnode n) { return n == 1 && mtp_enabled; }
+static bool apple_rtkit_helper_allowed(ofnode n) { return n == 1 && mtp_allowed; }
+static ofnode apple_mtp_input(ofnode n) { return (n == 1 && input_valid) ? 2 : 0; }
+
+#define ofnode_for_each_compatible_node(node, compat) \
+    for ((node) = (mtp_present && !strcmp((compat), "apple,mtp")) ? 1 : 0; \
+         (node); (node) = 0)
+''' + production + r'''
+int main(void)
+{
+    /* Enabled, allowed helper wired to enabled keyboard transport -> true. */
+    mtp_present = true; mtp_enabled = true; mtp_allowed = true; input_valid = true;
+    assert(apple_mtp_keyboard_enabled());
+
+    /* Desktop with disabled MTP (e.g. T6050/T6040/T8132 desktop) -> false. */
+    mtp_present = true; mtp_enabled = false; mtp_allowed = true; input_valid = true;
+    assert(!apple_mtp_keyboard_enabled());
+
+    /* Disallowed helper (OS-owned / halted handoff) -> false. */
+    mtp_present = true; mtp_enabled = true; mtp_allowed = false; input_valid = true;
+    assert(!apple_mtp_keyboard_enabled());
+
+    /* Enabled helper without an enabled DockChannel keyboard child -> false. */
+    mtp_present = true; mtp_enabled = true; mtp_allowed = true; input_valid = false;
+    assert(!apple_mtp_keyboard_enabled());
+
+    /* No apple,mtp node at all (e.g. T8152) -> false. */
+    mtp_present = false; mtp_enabled = true; mtp_allowed = true; input_valid = true;
+    assert(!apple_mtp_keyboard_enabled());
+
+    return 0;
+}
+'''
+    c, binary = tmp_path / 'mtp_kbd_en.c', tmp_path / 'mtp_kbd_en'
+    c.write_text(unit)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

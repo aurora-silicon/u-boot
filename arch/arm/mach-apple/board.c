@@ -13,6 +13,7 @@
 #include <env_internal.h>
 #include <fs.h>
 #include <u-boot/uuid.h>
+#include <iomux.h>
 #include <lmb.h>
 #include <nvme.h>
 #include <part.h>
@@ -1639,7 +1640,7 @@ static void apple_loader_initrd(ofnode chosen)
 	env_set("aurora_loader_initrd", buf);
 }
 
-static void apple_efi_late_init(bool start_keyboard)
+static void apple_efi_late_init(void)
 {
 	const char *str;
 	ofnode chosen;
@@ -1651,12 +1652,6 @@ static void apple_efi_late_init(bool start_keyboard)
 	}
 
 	/*
-	 * Replace the generic Apple defaults unless a saved environment
-	 * changed them.  USB is neither started at boot nor a boot target
-	 * until the USB-C PHY support has been validated; "usb start" still
-	 * works by hand.
-	 */
-	/*
 	 * Under UEFI Secure Boot the configured bootcmd stays: aurora_boot
 	 * falls back to booti, which no signature check covers.
 	 */
@@ -1665,12 +1660,6 @@ static void apple_efi_late_init(bool start_keyboard)
 		env_set("bootcmd", "run aurora_boot");
 	if (!strcmp(env_get("boot_targets") ?: "", "nvme usb"))
 		env_set("boot_targets", "nvme");
-	if (!strcmp(env_get("preboot") ?: "", "usb start"))
-		env_set("preboot", "");
-	/* EFI ConIn uses the active stdin; keep serial input available. */
-	if (start_keyboard && IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-	    IS_ENABLED(CONFIG_CMDLINE))
-		run_command("mtpkbd start", 0);
 
 	chosen = ofnode_path("/chosen");
 	if (!ofnode_valid(chosen))
@@ -1761,20 +1750,23 @@ static int j713_prepare_input(ofnode node)
 	return 0;
 }
 
-/* A disabled bus can still contain a matching HID child in the flat DT. */
-static bool apple_has_keyboard_transport(const char *compat)
+/* SPI keyboards register during console_init_r(), before board_late_init(). */
+static bool apple_spi_keyboard_active(void)
 {
-	ofnode node, parent;
+	struct stdio_dev *sdev;
 
-	ofnode_for_each_compatible_node(node, compat) {
-		parent = node;
-		while (ofnode_valid(parent) && ofnode_is_enabled(parent))
-			parent = ofnode_get_parent(parent);
-		if (!ofnode_valid(parent))
-			return true;
+	if (CONFIG_IS_ENABLED(CONSOLE_MUX)) {
+		int i;
+
+		for_each_console_dev(i, stdin, sdev) {
+			if (!strcmp(sdev->name, "spikbd"))
+				return true;
+		}
+		return false;
 	}
 
-	return false;
+	sdev = stdio_devices[stdin];
+	return sdev && !strcmp(sdev->name, "spikbd");
 }
 
 /*
@@ -1790,13 +1782,16 @@ static bool apple_has_keyboard_transport(const char *compat)
  * prompt, so "usb start" is not needed to reach it.  Machines without one
  * keep it, and "usb start" still works by hand.
  */
-static void apple_typec_late_init(void)
+static void apple_typec_late_init(bool start_keyboard)
 {
-	if (strcmp(env_get("preboot") ?: "", "usb start"))
-		return;
+	bool ready = false;
 
-	if (apple_has_keyboard_transport("apple,spi-hid-transport") ||
-	    apple_has_keyboard_transport("apple,dockchannel-hid"))
+	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB) && IS_ENABLED(CONFIG_CMDLINE) &&
+	    start_keyboard)
+		ready = !run_command("mtpkbd start", 0);
+
+	if (!strcmp(env_get("preboot") ?: "", "usb start") &&
+	    (ready || apple_spi_keyboard_active()))
 		env_set("preboot", "");
 }
 
@@ -1808,6 +1803,7 @@ static bool apple_mtp_keyboard_enabled(void)
 	ofnode_for_each_compatible_node(node, "apple,mtp")
 		if (ofnode_is_enabled(node) &&
 		    apple_rtkit_helper_allowed(node) &&
+		    apple_rtkit_helper_live(node) &&
 		    ofnode_valid(apple_mtp_input(node)))
 			return true;
 	return false;
@@ -1839,7 +1835,7 @@ int board_late_init(void)
 		start_keyboard = IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
 				 apple_mtp_keyboard_enabled();
 	}
-	/* A helper the OS adopts running is started for U-Boot's keyboard too. */
+	/* EFI boot policy is independent of keyboard discovery. */
 	if (apple_rtkit_helper_any_keeps_running() ||
 	    of_machine_is_compatible("apple,j613") ||
 	    of_machine_is_compatible("apple,t8140") ||
@@ -1848,9 +1844,9 @@ int board_late_init(void)
 	    of_machine_is_compatible("apple,t6041") ||
 	    of_machine_is_compatible("apple,t6050") ||
 	    of_machine_is_compatible("apple,t8152"))
-		apple_efi_late_init(start_keyboard);
-	else
-		apple_typec_late_init();
+		apple_efi_late_init();
+
+	apple_typec_late_init(start_keyboard);
 
 	/* somewhat based on the Linux Kernel boot requirements:
 	 * align by 2M and maximal FDT size 2M

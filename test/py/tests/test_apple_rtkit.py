@@ -32,6 +32,7 @@ typedef unsigned long ulong;
 #define FIELD_PREP(mask, val) (((u64)(val) << __builtin_ctzll((u64)(mask))) & (u64)(mask))
 #define ALIGN(v, a) (((v) + (a) - 1) & ~((a) - 1))
 #define SZ_16K 0x4000
+#define min_t(type, a, b) min((type)(a), (type)(b))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #ifndef ENOTSUPP
 #define ENOTSUPP 524
@@ -66,11 +67,20 @@ struct mbox_chan {
 
 static struct apple_mbox_msg rx_queue[32];
 static size_t rx_count, rx_pos;
+static ulong now_us, rx_delay[ARRAY_SIZE(rx_queue)];
+
+static ulong timer_get_us(void)
+{
+	return now_us;
+}
+
 static struct apple_mbox_msg tx_log[64];
 static size_t tx_count;
 
 static void reset_mbox(void)
 {
+	now_us = 0;
+	memset(rx_delay, 0, sizeof(rx_delay));
 	rx_count = 0;
 	rx_pos = 0;
 	tx_count = 0;
@@ -97,9 +107,13 @@ static int mbox_recv(struct mbox_chan *chan, void *data, ulong timeout)
 	struct apple_mbox_msg *msg = data;
 
 	(void)chan;
-	(void)timeout;
-	if (rx_pos >= rx_count)
+	if (rx_pos >= rx_count || rx_delay[rx_pos] > timeout) {
+		now_us += timeout;
+		if (rx_pos < rx_count)
+			rx_delay[rx_pos] -= timeout;
 		return -ETIMEDOUT;
+	}
+	now_us += rx_delay[rx_pos];
 	*msg = rx_queue[rx_pos++];
 	return 0;
 }
@@ -245,6 +259,39 @@ static void test_t6050_sys_ep_mask(void)
 	apple_rtkit_free(rtk);
 }
 
+static void test_sleep_deadline(void)
+{
+	struct mbox_chan chan = { 0 };
+	struct apple_rtkit *rtk = apple_rtkit_init(&chan, NULL, NULL, NULL);
+
+	assert(rtk);
+	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_QUIESCED;
+	rtk->iop_pwr = APPLE_RTKIT_PWR_STATE_ON;
+	reset_mbox();
+	/* A quiet context save exceeds one second, within the sleep budget. */
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_SLEEP), APPLE_RTKIT_EP_MGMT);
+	rx_delay[0] = 1500000;
+	assert(apple_rtkit_shutdown(rtk, APPLE_RTKIT_PWR_STATE_SLEEP) == 0);
+	assert(now_us == 1500000 && tx_count == 1);
+
+	/* Unrelated messages must not extend the overall deadline. */
+	rtk->iop_pwr = APPLE_RTKIT_PWR_STATE_ON;
+	reset_mbox();
+	push_rx(0, APPLE_RTKIT_EP_DEBUG);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_SLEEP), APPLE_RTKIT_EP_MGMT);
+	rx_delay[0] = 750000;
+	rx_delay[1] = APPLE_RTKIT_PWR_TIMEOUT_US;
+	assert(apple_rtkit_shutdown(rtk, APPLE_RTKIT_PWR_STATE_SLEEP) == -ETIMEDOUT);
+	assert(now_us == APPLE_RTKIT_PWR_TIMEOUT_US && rx_pos == 1);
+	assert(rtk->iop_pwr == APPLE_RTKIT_PWR_STATE_ON);
+
+	/* The existing idle timeout for other transitions is unchanged. */
+	reset_mbox();
+	assert(apple_rtkit_shutdown(rtk, APPLE_RTKIT_PWR_STATE_QUIESCED) == -ETIMEDOUT);
+	assert(now_us == TIMEOUT_1SEC_US);
+	apple_rtkit_free(rtk);
+}
+
 static void test_free_null(void)
 {
 	apple_rtkit_free(NULL);
@@ -256,6 +303,7 @@ int main(void)
 	test_epmap_overflow_and_duplicate_base();
 	test_inverted_hello_version_range();
 	test_t6050_sys_ep_mask();
+	test_sleep_deadline();
 	test_free_null();
 	printf("PASS\n");
 	return 0;

@@ -515,7 +515,6 @@ static bool enabled, halted, disabled, owned;
 static int streams = 1, cells = 1, sid = 1, second_node = 42, error;
 static bool rtkit_helper_os_owned(ofnode n) { (void)n; return owned; }
 static bool apple_mtp_halted_for_os(void) { return halted; }
-static bool of_machine_is_compatible(const char *c) { (void)c; return false; }
 static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
 static bool ofnode_equal(ofnode a, ofnode b) { return a == b; }
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
@@ -540,7 +539,8 @@ static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
         return node != 0;
     return (node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4")) ||
            (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4")) ||
-           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4"));
+           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4")) ||
+           (node == 5 && !strcmp(compat, "apple,t8132-rtk-helper-asc4"));
 }
 ''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[ret_fn:text.index('\n}', ret_fn) + 2] + '\n' + text[start:end] + r'''
 int main(void) {
@@ -568,8 +568,10 @@ int main(void) {
     assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(3));
     assert(apple_rtkit_helper_allowed(4));
+    assert(apple_rtkit_helper_allowed(5));
     sid = 2;
     assert(!apple_rtkit_helper_allowed(2));
+    assert(!apple_rtkit_helper_allowed(5));
     sid = 1;
     cells = 5;
     assert(apple_rtkit_helper_allowed(2));
@@ -601,7 +603,7 @@ int main(void) {
 
 
 def test_retained_handoff_follows_the_mtp_node(tmp_path):
-    """Every T6040/T6041 MTP is retained whatever the board; T8132 only on J713."""
+    """Every T8132/T6040/T6041/T6050 MTP is retained by compatible; desktops leave it disabled."""
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
     start = text.index('bool apple_rtkit_helper_retained(')
@@ -617,8 +619,9 @@ typedef int ofnode;
 struct row { const char *machine, *helper; bool enabled, retained; };
 static const struct row rows[] = {
     { "apple,j713", "apple,t8132-rtk-helper-asc4", true, true },
-    { "apple,j604", "apple,t8132-rtk-helper-asc4", true, false },
-    { "apple,j715", "apple,t8132-rtk-helper-asc4", true, false },
+    { "apple,j604", "apple,t8132-rtk-helper-asc4", true, true },
+    { "apple,j715", "apple,t8132-rtk-helper-asc4", true, true },
+    { "apple,j623", "apple,t8132-rtk-helper-asc4", false, true },
     { "apple,j614s", "apple,t6041-rtk-helper-asc4", true, true },
     { "apple,j616s", "apple,t6041-rtk-helper-asc4", true, true },
     { "apple,j614c", "apple,t6041-rtk-helper-asc4", true, true },
@@ -633,9 +636,6 @@ static const struct row rows[] = {
     { "apple,j413", "apple,t8112-rtk-helper-asc4", true, false },
 };
 static const struct row *row;
-static bool of_machine_is_compatible(const char *compat) {
-    return !strcmp(compat, row->machine);
-}
 /* Node 1 is the board's MTP helper. */
 static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
     return node == 1 && !strcmp(compat, row->helper);

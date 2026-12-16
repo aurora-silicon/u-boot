@@ -106,14 +106,12 @@ static bool rtkit_helper_uses_dram(struct udevice *dev)
 
 /*
  * The retained form: Linux consumes the initialized session without owning
- * its RTKit epoch. Every T6040/T6041 MTP gets it (both are apple,t6041-mtp,
- * and Linux keys its adoption on that compatible, not on the board); the
- * T8132 MTP only on the J713.
+ * its RTKit epoch. Every T8132, T6040/T6041, and T6050 laptop MTP gets it
+ * by compatible (desktops leave the MTP node disabled).
  */
 bool apple_rtkit_helper_retained(ofnode node)
 {
-	return (of_machine_is_compatible("apple,j713") &&
-		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
+	return ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4") ||
 	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
 	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
 }
@@ -340,10 +338,11 @@ bool apple_rtkit_helper_allowed(ofnode node)
 	}
 	/*
 	 * A single specifier need not mean stream 1. The generic live
-	 * handoff uses zero to mean no inherited stream. Only helpers
-	 * with a separate DRAM handoff can start on stream 0.
+	 * handoff uses zero to mean no inherited stream. Helpers with a
+	 * separate DRAM or retained handoff (such as J713 on SID 0) can
+	 * start on stream 0.
 	 */
-	return args.args[0] == 1 || (!args.args[0] && dram);
+	return args.args[0] == 1 || (!args.args[0] && (dram || retained));
 }
 
 static int rtkit_helper_bind(struct udevice *dev)

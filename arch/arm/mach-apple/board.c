@@ -1847,6 +1847,7 @@ int board_late_init(void)
 	    of_machine_is_compatible("apple,t6040") ||
 	    of_machine_is_compatible("apple,t6041") ||
 	    of_machine_is_compatible("apple,t6050") ||
+	    of_machine_is_compatible("apple,t8142") ||
 	    of_machine_is_compatible("apple,t8152"))
 		apple_efi_late_init(start_keyboard);
 	else

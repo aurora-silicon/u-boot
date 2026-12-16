@@ -44,7 +44,9 @@ struct nvme_id_ctrl {
 	__u8			mdts;
 	__u16			cntlid;
 	__u32			ver;
-	__u8			rsvd84[172];
+	__le32			rtd3r;
+	__le32			rtd3e;
+	__u8			rsvd92[164];
 	__le16			oacs;
 	__u8			acl;
 	__u8			aerl;
@@ -628,6 +630,7 @@ struct nvme_dev {
 	u32 qreg_shift;
 	u32 db_stride;
 	u32 ctrl_config;
+	u32 rtd3e_us;
 	struct nvme_bar __iomem *bar;
 	struct list_head namespaces;
 	char vendor[8];

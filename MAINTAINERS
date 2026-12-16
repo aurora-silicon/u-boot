@@ -155,6 +155,7 @@ F:	drivers/usb/host/xhci-pci-asmedia.c
 F:	drivers/watchdog/apple_wdt.c
 F:	include/configs/apple.h
 F:	test/py/tests/test_apple_keyboard_preboot.py
+F:	test/py/tests/test_apple_nvme_shutdown.py
 
 ARM
 M:	Tom Rini <trini@konsulko.com>

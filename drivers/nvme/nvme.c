@@ -71,8 +71,19 @@ static int nvme_wait_csts(struct nvme_dev *dev, u32 mask, u32 val)
 	int timeout;
 	ulong start;
 
-	/* Timeout field in the CAP register is in 500 millisecond units */
-	timeout = NVME_CAP_TIMEOUT(dev->cap) * 500;
+	if (mask == NVME_CSTS_SHST_MASK) {
+		/*
+		 * Allow for the reported D3 entry latency, with the same
+		 * 5 to 60 second shutdown bounds as Linux. A missing or
+		 * zero RTD3E gets the minimum.
+		 */
+		u32 usec = clamp_t(u32, dev->rtd3e_us, 5000000, 60000000);
+
+		timeout = DIV_ROUND_UP(usec, 1000);
+	} else {
+		/* CAP.TO covers ready transitions, in 500 ms units. */
+		timeout = NVME_CAP_TIMEOUT(dev->cap) * 500;
+	}
 
 	start = get_timer(0);
 	while (get_timer(start) < timeout) {
@@ -832,6 +843,7 @@ static int nvme_get_info_from_identify(struct nvme_dev *dev)
 		return -EIO;
 	}
 
+	dev->rtd3e_us = le32_to_cpu(ctrl->rtd3e);
 	dev->nn = le32_to_cpu(ctrl->nn);
 	dev->vwc = ctrl->vwc;
 	memcpy(dev->serial, ctrl->sn, sizeof(ctrl->sn));

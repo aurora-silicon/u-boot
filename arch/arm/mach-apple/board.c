@@ -1839,16 +1839,16 @@ int board_late_init(void)
 		start_keyboard = IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
 				 apple_mtp_keyboard_enabled();
 	}
-	/* A helper the OS adopts running is started for U-Boot's keyboard too. */
+	/*
+	 * Post-M3 Macs (identified by their post-M4 ANS2 NVMe block) and
+	 * Macs whose MTP helper is kept running for the OS boot their named
+	 * internal ESP via aurora_boot instead of generic bootflow scan.
+	 * J613 (M3 Air) keeps its board check for older devicetrees that
+	 * omit apple,rtkit-keep-running.
+	 */
 	if (apple_rtkit_helper_any_keeps_running() ||
-	    of_machine_is_compatible("apple,j613") ||
-	    of_machine_is_compatible("apple,t8140") ||
-	    of_machine_is_compatible("apple,t8132") ||
-	    of_machine_is_compatible("apple,t6040") ||
-	    of_machine_is_compatible("apple,t6041") ||
-	    of_machine_is_compatible("apple,t6050") ||
-	    of_machine_is_compatible("apple,t8142") ||
-	    of_machine_is_compatible("apple,t8152"))
+	    apple_nvme_has_post_m4() ||
+	    of_machine_is_compatible("apple,j613"))
 		apple_efi_late_init(start_keyboard);
 	else
 		apple_typec_late_init();

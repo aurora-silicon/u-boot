@@ -1077,3 +1077,25 @@ U_BOOT_DRIVER(apple_nvme) = {
 	.ops = &apple_nvme_ops,
 	.flags = DM_FLAG_OS_PREPARE,
 };
+
+bool apple_nvme_has_post_m4(void)
+{
+	struct uclass *uc;
+	struct udevice *dev;
+
+	if (uclass_get(UCLASS_NVME, &uc))
+		return false;
+
+	uclass_foreach_dev(dev, uc) {
+		const struct apple_nvme_hw *hw;
+
+		if (dev->driver != DM_DRIVER_GET(apple_nvme))
+			continue;
+
+		hw = (const struct apple_nvme_hw *)dev_get_driver_data(dev);
+		if (hw && hw->post_m4)
+			return true;
+	}
+
+	return false;
+}

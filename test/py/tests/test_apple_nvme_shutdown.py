@@ -142,3 +142,87 @@ int main(void)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', str(unit),
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_apple_nvme_has_post_m4(tmp_path):
+    nvme_apple = (Path(__file__).resolve().parents[3] /
+                  'drivers' / 'nvme' / 'nvme_apple.c').read_text()
+    start = nvme_apple.index('bool apple_nvme_has_post_m4(')
+    fn = nvme_apple[start:nvme_apple.index('\n}', start) + 2]
+    unit = tmp_path / 'post_m4.c'
+    unit.write_text(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#define UCLASS_NVME 1
+struct driver { int id; };
+static const struct driver apple_nvme_drv = { 1 };
+static const struct driver other_nvme_drv = { 2 };
+#define DM_DRIVER_GET(name) (&apple_nvme_drv)
+
+struct apple_nvme_hw { bool post_m4; };
+struct udevice {
+	const struct driver *driver;
+	unsigned long data;
+};
+struct uclass {
+	struct udevice *devs;
+	size_t count;
+};
+
+static struct uclass test_uc;
+static int uc_err;
+static int uclass_get(int id, struct uclass **ucp)
+{
+	assert(id == UCLASS_NVME);
+	if (uc_err)
+		return uc_err;
+	*ucp = &test_uc;
+	return 0;
+}
+#define uclass_foreach_dev(dev, uc) \
+	for (size_t _i = 0; _i < (uc)->count && ((dev) = &(uc)->devs[_i], 1); _i++)
+static unsigned long dev_get_driver_data(const struct udevice *dev)
+{
+	return dev->data;
+}
+""" + fn + r"""
+
+int main(void)
+{
+	struct apple_nvme_hw pre_m4 = { .post_m4 = false };
+	struct apple_nvme_hw post_m4 = { .post_m4 = true };
+	struct udevice only_other[] = { { &other_nvme_drv, (unsigned long)&post_m4 } };
+	struct udevice only_pre[] = { { &apple_nvme_drv, (unsigned long)&pre_m4 } };
+	struct udevice mixed[] = {
+		{ &other_nvme_drv, (unsigned long)&post_m4 },
+		{ &apple_nvme_drv, (unsigned long)&post_m4 },
+	};
+
+	uc_err = -1;
+	assert(!apple_nvme_has_post_m4());
+
+	uc_err = 0;
+	test_uc.devs = NULL;
+	test_uc.count = 0;
+	assert(!apple_nvme_has_post_m4());
+
+	test_uc.devs = only_other;
+	test_uc.count = 1;
+	assert(!apple_nvme_has_post_m4());
+
+	test_uc.devs = only_pre;
+	test_uc.count = 1;
+	assert(!apple_nvme_has_post_m4());
+
+	test_uc.devs = mixed;
+	test_uc.count = 2;
+	assert(apple_nvme_has_post_m4());
+	return 0;
+}
+""")
+    binary = tmp_path / 'post_m4'
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    str(unit), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

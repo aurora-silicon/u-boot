@@ -150,7 +150,7 @@ int main(void)
 
 
 def test_apple_usb2_stop(tmp_path):
-    """Check normal stop, forced reset and failed reset before ring cleanup."""
+    """Check ring cleanup after a failed probe, normal stop or forced reset."""
     host = Path(__file__).resolve().parents[3] / 'drivers/usb/host'
 
     def function(file, signature):
@@ -162,10 +162,12 @@ def test_apple_usb2_stop(tmp_path):
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 typedef unsigned int u32;
 struct regs { u32 or_usbsts, irq_pending; };
-struct xhci_ctrl { struct regs *hcor, *ir_set; };
+struct xhci_ctrl { struct regs *hcor, *ir_set; void *dcbaa; };
 struct apple_xhci_plat { int reset, phys; };
 struct udevice { struct apple_xhci_plat plat; struct xhci_ctrl ctrl; };
 #define dev_get_plat(dev) (&(dev)->plat)
@@ -188,16 +190,63 @@ static int reset_release_all(int *rst, int n)
     int err = reset_assert(rst);
     return err ? err : reset_free(rst);
 }
-static void xhci_cleanup(struct xhci_ctrl *ctrl) { record('C'); }
+static void xhci_cleanup(struct xhci_ctrl *ctrl)
+{
+    record('C');
+    ctrl->dcbaa = NULL;
+}
 static int dwc3_shutdown_phy(struct udevice *dev, int *phys)
 {
     record('P');
     return phy_error;
 }
+
+/* Reach xhci_register with a valid capability length and an active PHY. */
+typedef size_t fdt_size_t;
+struct xhci_hccr { u32 cr_capbase; };
+struct xhci_hcor;
+struct dwc3 { u32 g_txfifosiz; };
+static struct xhci_hccr caps = { sizeof(caps) };
+static int recovery_error;
+static bool rings_mapped;
+#define apple_xhci_check_port(dev) 0
+#define apple_xhci_check_dma(dev) 0
+#define dev_read_addr_size_name_ptr(dev, name, size) (*(size) = sizeof(caps), &caps)
+#define IS_ALIGNED(addr, align) (!((addr) % (align)))
+#define reset_get_by_index(dev, i, rst) 0
+#define reset_deassert(rst) 0
+#define dwc3_setup_phy(dev, phys) 0
+#define DWC3_REG_OFFSET 0
+#define dwc3_core_init(core) 0
+#define dwc3_set_mode(core, mode) ((void)(core))
+#define HC_LENGTH(val) (val)
+static int xhci_register(struct udevice *dev, struct xhci_hccr *caps,
+                         struct xhci_hcor *op)
+{
+    record('X');
+    if (rings_mapped)
+        dev->ctrl.dcbaa = caps;
+    assert_error = recovery_error;
+    return -ENODEV;
+}
 '''
     harness += function('xhci.c', 'int xhci_stop(')
+    harness += function('xhci-apple.c', 'static int apple_xhci_probe(')
     harness += function('xhci-apple.c', 'static int apple_xhci_remove(')
     harness += r'''
+static void failed_probe(bool mapped, int reset, const char *events)
+{
+    struct udevice dev = {0};
+
+    memset(trace, 0, sizeof(trace));
+    assert_error = 0;
+    recovery_error = reset;
+    rings_mapped = mapped;
+    assert(apple_xhci_probe(&dev) == -ENODEV);
+    assert(!strcmp(trace, events));
+    assert(dev.ctrl.dcbaa == (mapped && reset ? &caps : NULL));
+}
+
 static void check(int stop, int reset, int phy, int release, int result,
                   const char *events)
 {
@@ -215,6 +264,13 @@ static void check(int stop, int reset, int phy, int release, int result,
 
 int main(void)
 {
+    /* Assert reset, read caps, fail registration, stop PHY and assert
+     * reset again. Only reclaim live rings if that second reset worked.
+     */
+    failed_probe(true, 0, "ARXPACF");
+    failed_probe(true, -EIO, "ARXPAF");
+    failed_probe(false, 0, "ARXPAF");
+    failed_probe(false, -EIO, "ARXPAF");
     check(0, 0, 0, 0, 0, "SRWRWCPAF");
     check(-EBUSY, 0, 0, 0, 0, "SACPF");
     check(-ETIMEDOUT, 0, 0, 0, 0, "SACPF");

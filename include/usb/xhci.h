@@ -1279,6 +1279,15 @@ int xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 		  struct xhci_hcor *hcor);
 
 /**
+ * xhci_stop() - Stop the host without releasing its DMA buffers
+ *
+ * @ctrl: Controller to halt and reset
+ * Return: 0 on success or a negative error. Drivers with a hardware reset
+ * fallback must quiesce the controller before calling xhci_cleanup().
+ */
+int xhci_stop(struct xhci_ctrl *ctrl);
+
+/**
  * xhci_deregister() - Unregister an XHCI controller
  *
  * @dev:	Controller device

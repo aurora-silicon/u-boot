@@ -154,14 +154,26 @@ free_reset:
 static int apple_xhci_remove(struct udevice *dev)
 {
 	struct apple_xhci_plat *plat = dev_get_plat(dev);
+	struct xhci_ctrl *ctrl = dev_get_priv(dev);
 	int ret, err;
+	bool forced_reset;
 
-	/* Stop xHCI while its registers and DART mappings are still live. */
-	ret = xhci_deregister(dev);
-	if (ret)
-		return ret;
+	/* Keep the rings mapped until xHCI or its external reset stops DMA. */
+	ret = xhci_stop(ctrl);
+	forced_reset = ret != 0;
+	if (forced_reset) {
+		dev_warn(dev, "xHCI stop failed (%d), asserting DWC3 reset\n", ret);
+		ret = reset_assert(&plat->reset);
+		if (ret)
+			return ret;
+	}
+
+	xhci_cleanup(ctrl);
 	ret = dwc3_shutdown_phy(dev, &plat->phys);
-	err = reset_release_all(&plat->reset, 1);
+	if (forced_reset)
+		err = reset_free(&plat->reset);
+	else
+		err = reset_release_all(&plat->reset, 1);
 
 	return ret ? ret : err;
 }

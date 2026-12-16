@@ -147,3 +147,86 @@ int main(void)
     source.write_text(harness)
     subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_apple_usb2_stop(tmp_path):
+    """Check normal stop, forced reset and failed reset before ring cleanup."""
+    host = Path(__file__).resolve().parents[3] / 'drivers/usb/host'
+
+    def function(file, signature):
+        src = (host / file).read_text()
+        start = src.index(signature)
+        return src[start:src.index('\n}', start) + 2] + '\n'
+
+    harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <string.h>
+typedef unsigned int u32;
+struct regs { u32 or_usbsts, irq_pending; };
+struct xhci_ctrl { struct regs *hcor, *ir_set; };
+struct apple_xhci_plat { int reset, phys; };
+struct udevice { struct apple_xhci_plat plat; struct xhci_ctrl ctrl; };
+#define dev_get_plat(dev) (&(dev)->plat)
+#define dev_get_priv(dev) (&(dev)->ctrl)
+#define dev_warn(...) ((void)0)
+#define debug(...) ((void)0)
+#define STS_EINT 8
+#define ER_IRQ_DISABLE(val) ((val) & ~2U)
+static int stop_error, assert_error, phy_error, free_error;
+static char trace[32];
+static void record(char event) { trace[strlen(trace)] = event; }
+static int xhci_reset(struct regs *regs) { record('S'); return stop_error; }
+static u32 xhci_readl(u32 *reg) { record('R'); return *reg; }
+static void xhci_writel(u32 *reg, u32 val) { record('W'); *reg = val; }
+static int reset_assert(int *rst) { record('A'); return assert_error; }
+static int reset_free(int *rst) { record('F'); return free_error; }
+static int reset_release_all(int *rst, int n)
+{
+    assert(n == 1);
+    int err = reset_assert(rst);
+    return err ? err : reset_free(rst);
+}
+static void xhci_cleanup(struct xhci_ctrl *ctrl) { record('C'); }
+static int dwc3_shutdown_phy(struct udevice *dev, int *phys)
+{
+    record('P');
+    return phy_error;
+}
+'''
+    harness += function('xhci.c', 'int xhci_stop(')
+    harness += function('xhci-apple.c', 'static int apple_xhci_remove(')
+    harness += r'''
+static void check(int stop, int reset, int phy, int release, int result,
+                  const char *events)
+{
+    struct regs regs = {0};
+    struct udevice dev = { .ctrl = { &regs, &regs } };
+
+    memset(trace, 0, sizeof(trace));
+    stop_error = stop;
+    assert_error = reset;
+    phy_error = phy;
+    free_error = release;
+    assert(apple_xhci_remove(&dev) == result);
+    assert(!strcmp(trace, events));
+}
+
+int main(void)
+{
+    check(0, 0, 0, 0, 0, "SRWRWCPAF");
+    check(-EBUSY, 0, 0, 0, 0, "SACPF");
+    check(-ETIMEDOUT, 0, 0, 0, 0, "SACPF");
+    check(-EBUSY, -EIO, 0, 0, -EIO, "SA");
+    check(-EBUSY, 0, 0, -EIO, -EIO, "SACPF");
+    check(-EBUSY, 0, -EINVAL, -EIO, -EINVAL, "SACPF");
+    check(0, -EIO, 0, 0, -EIO, "SRWRWCPA");
+    return 0;
+}
+'''
+    source = tmp_path / 'stop.c'
+    binary = tmp_path / 'stop'
+    source.write_text(harness)
+    subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

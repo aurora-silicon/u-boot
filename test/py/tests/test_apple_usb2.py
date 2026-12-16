@@ -230,3 +230,98 @@ int main(void)
     source.write_text(harness)
     subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_apple_usb2_scratchpads(tmp_path):
+    """DMA unmap must match allocation even when DWC3 is held in reset."""
+    root = Path(__file__).resolve().parents[3]
+    header = (root / 'include/usb/xhci.h').read_text()
+    source = (root / 'drivers/usb/host/xhci-mem.c').read_text()
+
+    def extract(src, start, end):
+        i = src.index(start)
+        return src[i:src.index(end, i) + len(end)] + '\n'
+
+    harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <malloc.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+#define cpu_to_le64(x) __builtin_bswap64(x)
+#define le64_to_cpu(x) __builtin_bswap64(x)
+#define BUG_ON(cond) assert(!(cond))
+#define xhci_flush_cache(addr, size) ((void)0)
+#define xhci_malloc malloc
+#define iommu_dma_mapping_error(addr) (!(addr))
+'''
+    harness += extract(header, '#define HCS_MAX_SCRATCHPAD(', '\n')
+    harness += extract(header, 'struct xhci_scratchpad {', '};')
+    harness += r'''
+struct xhci_hccr { uint32_t cr_hcsparams2; };
+struct xhci_hcor { uint32_t or_pagesize; };
+struct dcbaa { u64 dev_context_ptrs[1]; };
+struct xhci_ctrl {
+    struct xhci_hccr *hccr;
+    struct xhci_hcor *hcor;
+    struct xhci_scratchpad *scratchpad;
+    struct dcbaa *dcbaa;
+    int page_size;
+};
+static unsigned int maps, fail_at, in_reset;
+static size_t sizes[2];
+static uint32_t xhci_readl(uint32_t *reg)
+{
+    assert(!in_reset);
+    return *reg;
+}
+static u64 xhci_dma_map(struct xhci_ctrl *ctrl, void *ptr, size_t size)
+{
+    assert(ptr && size && maps < 2);
+    if (maps + 1 == fail_at)
+        return 0;
+    sizes[maps++] = size;
+    return 0x100000ULL * maps;
+}
+static void xhci_dma_unmap(struct xhci_ctrl *ctrl, u64 addr, size_t size)
+{
+    assert(maps && addr == 0x100000ULL * maps);
+    assert(size == sizes[--maps]);
+}
+'''
+    harness += extract(source, 'static int xhci_scratchpad_alloc(', '\n}')
+    harness += extract(source, 'static void xhci_scratchpad_free(', '\n}')
+    harness += r'''
+static void check(unsigned int count, unsigned int fail)
+{
+    struct xhci_hccr cap = { ((count & 31) << 27) | ((count & 0x3e0) << 16) };
+    struct xhci_hcor op = { 4 };
+    struct dcbaa base = {0};
+    struct xhci_ctrl ctrl = { .hccr = &cap, .hcor = &op, .dcbaa = &base };
+
+    fail_at = fail;
+    in_reset = 0;
+    assert(xhci_scratchpad_alloc(&ctrl) == (fail ? -ENOMEM : 0));
+    assert(maps == (count && !fail ? 2 : 0));
+    in_reset = 1;
+    xhci_scratchpad_free(&ctrl);
+    assert(!maps && !ctrl.scratchpad && !base.dev_context_ptrs[0]);
+}
+
+int main(void)
+{
+    check(0, 0);
+    check(1, 0);
+    check(33, 0);
+    check(2, 1);
+    check(2, 2);
+    return 0;
+}
+'''
+    cfile = tmp_path / 'scratchpad.c'
+    binary = tmp_path / 'scratchpad'
+    cfile.write_text(harness)
+    subprocess.run(['cc', '-Wall', '-Werror', str(cfile), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

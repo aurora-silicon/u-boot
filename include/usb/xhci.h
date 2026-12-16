@@ -1038,6 +1038,7 @@ struct xhci_erst {
 struct xhci_scratchpad {
 	void *scratchpad;
 	u64 *sp_array;
+	int num_sp;
 };
 
 /*

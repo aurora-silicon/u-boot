@@ -94,6 +94,7 @@ static int apple_xhci_check_port(struct udevice *dev)
 static int apple_xhci_probe(struct udevice *dev)
 {
 	struct apple_xhci_plat *plat = dev_get_plat(dev);
+	struct xhci_ctrl *ctrl;
 	struct xhci_hccr *hccr;
 	struct xhci_hcor *hcor;
 	struct dwc3 *core;
@@ -145,7 +146,14 @@ static int apple_xhci_probe(struct udevice *dev)
 shutdown:
 	dwc3_shutdown_phy(dev, &plat->phys);
 assert_reset:
-	reset_assert(&plat->reset);
+	/*
+	 * A failed start can leave the rings mapped. Both a partial
+	 * xhci_mem_init() unwind and xhci_cleanup() clear dcbaa.
+	 * Reclaim remaining buffers only once DWC3 is in reset.
+	 */
+	ctrl = dev_get_priv(dev);
+	if (!reset_assert(&plat->reset) && ctrl->dcbaa)
+		xhci_cleanup(ctrl);
 free_reset:
 	reset_free(&plat->reset);
 	return ret;

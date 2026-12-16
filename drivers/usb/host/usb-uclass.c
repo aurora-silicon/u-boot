@@ -382,7 +382,6 @@ static void run_threads(void)
 
 int usb_init(void)
 {
-	int controllers_initialized = 0;
 	unsigned long t0 = timer_get_us();
 	struct usb_uclass_priv *uc_priv;
 	struct usb_bus_priv *priv;
@@ -412,8 +411,6 @@ int usb_init(void)
 	if (CONFIG_IS_ENABLED(UTHREAD))
 		run_threads();
 
-	usb_started = true;
-
 	/*
 	 * lowlevel init done, now scan the bus for devices i.e. search HUBs
 	 * and configure them, first scan primary controllers.
@@ -422,7 +419,7 @@ int usb_init(void)
 		if (!device_active(bus))
 			continue;
 
-		controllers_initialized++;
+		usb_started = true;
 
 		priv = dev_get_uclass_priv(bus);
 		if (!priv->companion)
@@ -463,7 +460,7 @@ int usb_init(void)
 	remove_inactive_children(uc, bus);
 
 	/* if we were not able to find at least one working bus, bail out */
-	if (controllers_initialized == 0)
+	if (!usb_started)
 		printf("No USB controllers found\n");
 
 	debug("USB initialized in %ld ms\n",

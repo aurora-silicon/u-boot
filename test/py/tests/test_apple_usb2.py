@@ -91,3 +91,59 @@ int main(void)
     source.write_text(harness)
     subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_apple_usb2_dma(tmp_path):
+    """Cover one provider, two streams sharing one DART and split DARTs."""
+    src = (Path(__file__).resolve().parents[3] / 'drivers/usb/host/xhci-apple.c').read_text()
+    start = src.index('static int apple_xhci_check_dma(')
+    harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+
+struct udevice {
+    struct udevice *iommu;
+    bool bypass;
+};
+struct ofnode_phandle_args { struct udevice *node; };
+static struct udevice dart0, dart1;
+static int num_streams;
+#define dev_count_phandle_with_args(...) num_streams
+#define dev_err(...) ((void)0)
+#define apple_dart_is_bypass(dart) ((dart)->bypass)
+#define uclass_get_device_by_ofnode(id, node, out) (*(out) = (node), 0)
+#define dev_read_phandle_with_args(d, p, c, n, i, out) \
+    (assert((i) == 0), (out)->node = &dart0, 0)
+'''
+    harness += src[start:src.index('\n}', start) + 2]
+    harness += r'''
+
+int main(void)
+{
+    struct udevice host = { .iommu = &dart0 };
+
+    num_streams = 0;
+    assert(apple_xhci_check_dma(&host) == -EINVAL);
+    num_streams = 3;
+    assert(apple_xhci_check_dma(&host) == -EINVAL);
+    num_streams = 1;
+    assert(!apple_xhci_check_dma(&host));
+    num_streams = 2;
+    assert(!apple_xhci_check_dma(&host));
+
+    host.iommu = &dart1;
+    for (int mask = 0; mask < 4; mask++) {
+        dart0.bypass = mask & 1;
+        dart1.bypass = mask & 2;
+        assert(apple_xhci_check_dma(&host) == (mask == 3 ? 0 : -EOPNOTSUPP));
+    }
+    host.iommu = 0;
+    assert(apple_xhci_check_dma(&host) == -EINVAL);
+}
+'''
+    source = tmp_path / 'usb2-dma.c'
+    binary = tmp_path / 'usb2-dma'
+    source.write_text(harness)
+    subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

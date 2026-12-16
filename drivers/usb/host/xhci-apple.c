@@ -10,7 +10,9 @@
 #include <usb.h>
 #include <dwc3-uboot.h>
 #include <usb/xhci.h>
+#include <asm/arch/dart.h>
 #include <asm/io.h>
+#include <dm/device_compat.h>
 #include <dt-bindings/phy/phy.h>
 #include <linux/usb/dwc3.h>
 #include <linux/usb/otg.h>
@@ -19,6 +21,40 @@ struct apple_xhci_plat {
 	struct reset_ctl reset;
 	struct phy_bulk phys;
 };
+
+/*
+ * dev_iommu_enable() probes all providers but dev_iommu_dma_map() uses
+ * only the last one. Two streams on one DART share its page tables.
+ * Distinct DARTs can share the xHCI buffers only if both already use
+ * physical addresses. Don't change the mode chosen by the DART driver.
+ */
+static int apple_xhci_check_dma(struct udevice *dev)
+{
+	struct ofnode_phandle_args args;
+	struct udevice *first;
+	int count, ret;
+
+	count = dev_count_phandle_with_args(dev, "iommus", "#iommu-cells", 0);
+	if (count < 1 || count > 2 || !dev->iommu)
+		return -EINVAL;
+	if (count == 1)
+		return 0;
+
+	ret = dev_read_phandle_with_args(dev, "iommus", "#iommu-cells", 0, 0,
+					 &args);
+	if (ret)
+		return ret;
+	ret = uclass_get_device_by_ofnode(UCLASS_IOMMU, args.node, &first);
+	if (ret)
+		return ret;
+	if (first != dev->iommu &&
+	    (!apple_dart_is_bypass(first) || !apple_dart_is_bypass(dev->iommu))) {
+		dev_err(dev, "Cannot share DMA mappings across separate DARTs\n");
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
 
 /* A fixed hub has a different host field and no Type-C role change. */
 static int apple_xhci_check_port(struct udevice *dev)
@@ -66,6 +102,9 @@ static int apple_xhci_probe(struct udevice *dev)
 	int ret;
 
 	ret = apple_xhci_check_port(dev);
+	if (ret)
+		return ret;
+	ret = apple_xhci_check_dma(dev);
 	if (ret)
 		return ret;
 	hccr = dev_read_addr_size_name_ptr(dev, "dwc3-core", &size);

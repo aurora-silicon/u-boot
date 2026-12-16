@@ -70,7 +70,7 @@ static int complete(struct usb_device *udev)
                        if line.startswith('\tbool '))
     harness += tx[tx.index('again_ctrl:'):]
     harness += r'''
-static void check(int code, int rc, int reset)
+static void check(int code, int rc, int reset, u32 residual)
 {
     struct usb_device dev = {0};
 
@@ -80,7 +80,7 @@ static void check(int code, int rc, int reset)
     trbs[1].trans_event.flags = SLOT_ONE_EP(2);
     trbs[0].trans_event.transfer_len = (COMP_SHORT_TX << 24) | 46;
     trbs[1].trans_event.transfer_len = COMP_SUCCESS << 24;
-    trbs[2].trans_event.transfer_len = code << 24;
+    trbs[2].trans_event.transfer_len = (code << 24) | residual;
 
     assert(complete(&dev) == rc);
     assert((dev.status == 0) == (code == COMP_SUCCESS));
@@ -92,11 +92,15 @@ static void check(int code, int rc, int reset)
 
 int main(void)
 {
-    check(COMP_SUCCESS, 0, 0);
-    check(COMP_STALL, -EPIPE, 1);
+    check(COMP_SUCCESS, 0, 0, 0);
+    /* The status event carries no data, even with a residual. */
+    check(COMP_SUCCESS, 0, 0, 46);
+    check(COMP_STALL, -EPIPE, 1, 0);
+    check(COMP_STALL, -EPIPE, 1, 46);
     /* usb_control_msg checks dev.status when the driver returns zero. */
-    check(COMP_TX_ERR, 0, 0);
-    check(0, -ETIMEDOUT, 0);
+    check(COMP_TX_ERR, 0, 0, 0);
+    check(COMP_TX_ERR, 0, 0, 46);
+    check(0, -ETIMEDOUT, 0, 0);
 }
 '''
     source = tmp_path / 'control.c'

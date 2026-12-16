@@ -1242,15 +1242,15 @@ again_ctrl:
 	BUG_ON(TRB_TO_SLOT_ID(field) != slot_id);
 	BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
 
-	short_packet = GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len)) ==
-		       COMP_SHORT_TX;
-	if (status_stage) {
+	field = le32_to_cpu(event->trans_event.transfer_len);
+	short_packet = GET_COMP_CODE(field) == COMP_SHORT_TX;
+	/* Only a failed status stage changes the short read's result. */
+	if (!status_stage) {
+		record_transfer_result(udev, event, length);
+	} else if (GET_COMP_CODE(field) != COMP_SUCCESS) {
 		int unused;
 
-		/* Keep the actual length reported by the short data stage. */
 		record_transfer_result_raw(event, 0, &udev->status, &unused);
-	} else {
-		record_transfer_result(udev, event, length);
 	}
 	xhci_acknowledge_event(ctrl);
 	if (udev->status == USB_ST_STALLED) {

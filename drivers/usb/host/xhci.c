@@ -1263,7 +1263,9 @@ static int xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 				| 0x01, &ctrl->hub_desc.wHubCharacteristics);
 
 	if (xhci_start(hcor)) {
-		xhci_reset(hcor);
+		/* Release DMA buffers only after the controller has reset. */
+		if (!xhci_reset(hcor))
+			xhci_cleanup(ctrl);
 		return -ENODEV;
 	}
 

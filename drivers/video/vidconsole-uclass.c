@@ -17,6 +17,7 @@
 #include <cyclic.h>
 #include <log.h>
 #include <dm.h>
+#include <dm/uclass-internal.h>
 #include <malloc.h>
 #include <time.h>
 #include <asm/global_data.h>
@@ -1067,7 +1068,10 @@ bool vidconsole_quiet_boot(void)
 	struct udevice *dev;
 	struct uclass *uc;
 
-	if (uclass_get(UCLASS_VIDEO_CONSOLE, &uc))
+	if (!gd || !gd->uclass_root)
+		return false;
+	uc = uclass_find(UCLASS_VIDEO_CONSOLE);
+	if (!uc)
 		return false;
 	uclass_foreach_dev(dev, uc) {
 		struct vidconsole_priv *priv = dev_get_uclass_priv(dev);
@@ -1084,7 +1088,10 @@ void vidconsole_quiet_boot_clear(void)
 	struct udevice *dev;
 	struct uclass *uc;
 
-	if (uclass_get(UCLASS_VIDEO_CONSOLE, &uc))
+	if (!gd || !gd->uclass_root)
+		return;
+	uc = uclass_find(UCLASS_VIDEO_CONSOLE);
+	if (!uc)
 		return;
 	uclass_foreach_dev(dev, uc) {
 		struct vidconsole_priv *priv = dev_get_uclass_priv(dev);
@@ -1096,24 +1103,30 @@ void vidconsole_quiet_boot_clear(void)
 
 void vidconsole_quiet_boot_end(bool clear)
 {
+	static bool in_progress;
 	struct udevice *dev;
 	struct uclass *uc;
 
-	if (uclass_get(UCLASS_VIDEO_CONSOLE, &uc))
+	if (in_progress || !gd || !gd->uclass_root)
 		return;
-	uclass_foreach_dev(dev, uc) {
-		struct vidconsole_priv *priv = dev_get_uclass_priv(dev);
+	in_progress = true;
+	uc = uclass_find(UCLASS_VIDEO_CONSOLE);
+	if (uc) {
+		uclass_foreach_dev(dev, uc) {
+			struct vidconsole_priv *priv = dev_get_uclass_priv(dev);
 
-		if (!device_active(dev) || !priv->quiet_boot)
-			continue;
-		priv->quiet_boot = false;
-		priv->quiet = false;
-		if (clear || priv->clear_pending) {
-			vidconsole_clear_and_reset(dev);
-			video_sync(dev->parent, true);
+			if (!device_active(dev) || !priv->quiet_boot)
+				continue;
+			priv->quiet_boot = false;
+			priv->quiet = false;
+			if (clear || priv->clear_pending) {
+				vidconsole_clear_and_reset(dev);
+				video_sync(dev->parent, true);
+			}
+			priv->clear_pending = false;
 		}
-		priv->clear_pending = false;
 	}
+	in_progress = false;
 }
 #endif /* VIDEO_QUIET_BOOT */
 

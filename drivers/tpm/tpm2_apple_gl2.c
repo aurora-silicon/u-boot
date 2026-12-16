@@ -18,7 +18,7 @@
 
 #define GL2_FTPM_RO_OFF		0x20000UL
 #define GL2_FTPM_MBOX_OFF	0x30000UL
-#define GL2_FTPM_TOTAL_SIZE	0x4b4000UL
+#define GL2_FTPM_CORE_SIZE	0xb4000UL /* 720 KiB core (PPL metadata is in reg[1]) */
 #define GL2_FTPM_PREOS_OFF	0x0600UL
 
 #define GL2_FTPM_RO_MAGIC	0x474c3252U /* "GL2R" */
@@ -163,7 +163,7 @@ static int apple_gl2_tpm_probe(struct udevice *dev)
 	s64 ping;
 
 	base = dev_read_addr_size(dev, &size);
-	if (base == FDT_ADDR_T_NONE || size < GL2_FTPM_TOTAL_SIZE)
+	if (base == FDT_ADDR_T_NONE || size < GL2_FTPM_CORE_SIZE)
 		return -ENODEV;
 
 	magic = readl((void *)((uintptr_t)base + GL2_FTPM_RO_OFF + GL2_RO_OFF_MAGIC));

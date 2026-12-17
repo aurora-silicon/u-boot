@@ -11,6 +11,7 @@
 #include <asm/state.h>
 #include <asm/test.h>
 #include <dm/device-internal.h>
+#include <dm/lists.h>
 #include <dm/test.h>
 #include <dm/uclass-internal.h>
 #include <test/test.h>
@@ -146,6 +147,33 @@ static int count_usb_devices(void)
 
 	return count;
 }
+
+/* A start before any controller is bound must leave USB retryable. */
+static int dm_test_usb_retry(struct unit_test_state *uts)
+{
+	struct udevice *bus, *parent;
+	ofnode node;
+
+	state_set_skip_delays(true);
+	ut_assertok(uclass_find_device(UCLASS_USB, 0, &bus));
+	node = dev_ofnode(bus);
+	parent = dev_get_parent(bus);
+	ut_assertok(device_unbind(bus));
+	ut_asserteq(-ENOENT, usb_init());
+	ut_assert(!usb_started);
+
+	/* Bind the sandbox host and retry without an intervening usb_stop(). */
+	ut_assertok(lists_bind_fdt(parent, node, &bus, NULL, false));
+	ut_assertok(usb_init());
+	ut_assert(usb_started);
+	ut_assert(device_active(bus));
+	ut_assert(count_usb_devices() > 0);
+	ut_assertok(usb_stop());
+
+	return 0;
+}
+
+DM_TEST(dm_test_usb_retry, UTF_SCAN_PDATA | UTF_SCAN_FDT);
 
 /* test that no USB devices are found after we stop the stack */
 static int dm_test_usb_stop(struct unit_test_state *uts)

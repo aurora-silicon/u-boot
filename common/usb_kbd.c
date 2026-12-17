@@ -6,6 +6,7 @@
  * Part of this source has been derived from the Linux USB
  * project.
  */
+#include <bootstage.h>
 #include <console.h>
 #include <dm.h>
 #include <env.h>
@@ -670,6 +671,7 @@ static int probe_usb_keyboard(struct usb_device *dev)
 	}
 #endif
 
+	bootstage_mark_name(BOOTSTAGE_ID_USB_KBD, "usb_kbd");
 	return 0;
 
 err_dereg:

@@ -157,6 +157,12 @@ a window, none of the following happens.
   place. That needs ``CONFIG_GZIP`` or ``CONFIG_ZSTD`` for the image's
   compression; the window implies ``CONFIG_ZSTD``, the method distributions
   use.
+* Some GRUB builds start the arm64 EFI stub without calling
+  ``LoadImage``. The loaded image handle still describes GRUB. In that
+  case U-Boot recognises GRUB by its ``mods`` section and module magic,
+  and serves the aligned loader-code allocation from the window. The
+  stub can then run in place even with ``nokaslr``. Allocations for the
+  initrd and for a UKI wrapper loaded by shim follow their usual paths.
 * The kernel in a UKI. systemd-stub loads it into loader code it allocates
   itself. U-Boot serves loader code from the window when the image asking for
   it is a PE image with a ``.linux`` section.

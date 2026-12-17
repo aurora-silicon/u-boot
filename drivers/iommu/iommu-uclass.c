@@ -64,6 +64,8 @@ static int dev_pci_iommu_enable(struct udevice *dev)
 			return ret;
 		}
 		dev->iommu = dev_iommu;
+		dev->iommus[0] = dev_iommu;
+		dev->num_iommus = 1;
 		break;
 	}
 
@@ -101,6 +103,23 @@ int dev_iommu_enable(struct udevice *dev)
 			return ret;
 		}
 		dev->iommu = dev_iommu;
+		if (dev->num_iommus < DM_MAX_IOMMUS) {
+			int j;
+			bool dup = false;
+
+			for (j = 0; j < dev->num_iommus; j++) {
+				if (dev->iommus[j] == dev_iommu) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				dev->iommus[dev->num_iommus++] = dev_iommu;
+		} else {
+			log_err("%s: Too many IOMMUs for '%s'\n",
+				__func__, dev->name);
+			return -ENOSPC;
+		}
 
 		if (dev->parent && dev->parent->iommu == dev_iommu)
 			continue;
@@ -128,8 +147,48 @@ int dev_iommu_enable(struct udevice *dev)
 dma_addr_t dev_iommu_dma_map(struct udevice *dev, void *addr, size_t size)
 {
 	const struct iommu_ops *ops;
+	dma_addr_t dva = IOMMU_DMA_MAPPING_ERROR;
+	int i;
 
-	if (dev->iommu) {
+	if (dev->num_iommus > 0) {
+		for (i = 0; i < dev->num_iommus; i++) {
+			struct udevice *iommu = dev->iommus[i];
+			dma_addr_t cur;
+
+			ops = device_get_ops(iommu);
+			if (!ops || !ops->map)
+				continue;
+			cur = ops->map(iommu, addr, size);
+			if (iommu_dma_mapping_error(cur)) {
+				while (i-- > 0) {
+					ops = device_get_ops(dev->iommus[i]);
+					if (ops && ops->unmap)
+						ops->unmap(dev->iommus[i], dva,
+							   size);
+				}
+				return IOMMU_DMA_MAPPING_ERROR;
+			}
+			if (i == 0) {
+				dva = cur;
+			} else if (cur != dva) {
+				log_err("%s: DVA mismatch across IOMMUs for '%s' (%#llx != %#llx)\n",
+					__func__, dev->name,
+					(unsigned long long)cur,
+					(unsigned long long)dva);
+				if (ops->unmap)
+					ops->unmap(iommu, cur, size);
+				while (i-- > 0) {
+					ops = device_get_ops(dev->iommus[i]);
+					if (ops && ops->unmap)
+						ops->unmap(dev->iommus[i], dva,
+							   size);
+				}
+				return IOMMU_DMA_MAPPING_ERROR;
+			}
+		}
+		if (!iommu_dma_mapping_error(dva))
+			return dva;
+	} else if (dev->iommu) {
 		ops = device_get_ops(dev->iommu);
 		if (ops && ops->map)
 			return ops->map(dev->iommu, addr, size);
@@ -141,9 +200,19 @@ dma_addr_t dev_iommu_dma_map(struct udevice *dev, void *addr, size_t size)
 void dev_iommu_dma_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 {
 	const struct iommu_ops *ops;
+	int i;
 
 	if (iommu_dma_mapping_error(addr))
 		return;
+
+	if (dev->num_iommus > 0) {
+		for (i = 0; i < dev->num_iommus; i++) {
+			ops = device_get_ops(dev->iommus[i]);
+			if (ops && ops->unmap)
+				ops->unmap(dev->iommus[i], addr, size);
+		}
+		return;
+	}
 
 	if (dev->iommu) {
 		ops = device_get_ops(dev->iommu);

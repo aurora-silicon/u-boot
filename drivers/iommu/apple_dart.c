@@ -18,6 +18,7 @@
 
 #define DART_PARAMS2		0x0004
 #define  DART_PARAMS2_BYPASS_SUPPORT	BIT(0)
+#define  DART_T8110_PARAMS2_CTC		BIT(4)
 
 #define DART_T8020_TLB_CMD		0x0020
 #define  DART_T8020_TLB_CMD_FLUSH		BIT(20)
@@ -44,9 +45,11 @@
 #define  DART_T8110_MAX_STREAMS			256
 #define DART_T8110_TLB_CMD		0x0080
 #define  DART_T8110_TLB_CMD_BUSY		BIT(31)
+#define  DART_T8110_TLB_CMD_V2			BIT(15)
 #define  DART_T8110_TLB_CMD_OP		GENMASK(10, 8)
 #define  DART_T8110_TLB_CMD_OP_FLUSH_SID	1
 #define  DART_T8110_TLB_CMD_STREAM		GENMASK(7, 0)
+#define DART_T8110_CTC_FLUSH		0x0600
 #define DART_T8110_ERROR		0x0100
 #define DART_T8110_ERROR_MASK		0x0104
 #define DART_T8110_ERROR_ADDR_LO	0x0170
@@ -99,7 +102,9 @@ struct apple_dart_priv {
 	int npt_pages;
 	int bypass, shift;
 	u32 ias, oas;
+	u16 version;
 	bool four_level;
+	bool ctc_flush;
 	/* Leave bypass or 4-level tables in place at removal: a coprocessor still uses them. */
 	bool retain_bypass;
 
@@ -181,10 +186,13 @@ static int apple_dart_t8110_flush_tlb(struct apple_dart_priv *priv)
 
 	/* OP=1 flushes one SID, not all streams. Match Linux's sequence. */
 	for (sid = 0; sid < priv->nsid; sid++) {
-		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP,
-				  DART_T8110_TLB_CMD_OP_FLUSH_SID) |
-		       FIELD_PREP(DART_T8110_TLB_CMD_STREAM, sid),
-		       priv->base + DART_T8110_TLB_CMD);
+		u32 cmd = FIELD_PREP(DART_T8110_TLB_CMD_OP,
+				     DART_T8110_TLB_CMD_OP_FLUSH_SID) |
+			  FIELD_PREP(DART_T8110_TLB_CMD_STREAM, sid);
+
+		if (priv->version >= 0x0202)
+			cmd |= DART_T8110_TLB_CMD_V2;
+		writel(cmd, priv->base + DART_T8110_TLB_CMD);
 		ret = readl_poll_timeout(priv->base + DART_T8110_TLB_CMD, val,
 					 !(val & DART_T8110_TLB_CMD_BUSY),
 					 DART_TLB_FLUSH_TIMEOUT_US);
@@ -195,6 +203,8 @@ static int apple_dart_t8110_flush_tlb(struct apple_dart_priv *priv)
 			return ret;
 		}
 	}
+	if (priv->ctc_flush && priv->version >= 0x0202)
+		writel(0, priv->base + DART_T8110_CTC_FLUSH);
 
 	return 0;
 }
@@ -477,7 +487,10 @@ static int apple_dart_probe(struct udevice *dev)
 		params3 = readl(priv->base + DART_T8110_PARAMS3);
 		priv->ias = FIELD_GET(DART_T8110_PARAMS3_VA_WIDTH, params3);
 		priv->oas = FIELD_GET(DART_T8110_PARAMS3_PA_WIDTH, params3);
+		priv->version = params3 & 0xffff;
 		priv->four_level = priv->ias > 36;
+		priv->ctc_flush = !!(readl(priv->base + DART_PARAMS2) &
+				     DART_T8110_PARAMS2_CTC);
 
 		params4 = readl(priv->base + DART_T8110_PARAMS4);
 		priv->nsid = params4 & DART_T8110_PARAMS4_NSID_MASK;

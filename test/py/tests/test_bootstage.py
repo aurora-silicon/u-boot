@@ -23,6 +23,9 @@ For example:
     }
 """
 
+from pathlib import Path
+import subprocess
+
 import pytest
 
 @pytest.mark.buildconfigspec('bootstage')
@@ -81,3 +84,25 @@ def test_bootstage_stash_and_unstash(ubman):
     ubman.run_command('bootstage unstash %x %x' % (addr, size))
     output = ubman.run_command('echo $?')
     assert output.endswith('0')
+
+
+@pytest.mark.boardspec('sandbox')
+@pytest.mark.buildconfigspec('cmd_bootstage')
+@pytest.mark.buildconfigspec('cmd_usb')
+@pytest.mark.buildconfigspec('usb_keyboard')
+@pytest.mark.parametrize('tree, keyboard', [('sandbox', False), ('test', True)])
+def test_bootstage_usb_keyboard(ubman, tmp_path, tree, keyboard):
+    """Only a registered keyboard earns a mark, even after USB reset."""
+    build = Path(ubman.config.build_dir).resolve()
+    dtb = build / 'arch/sandbox/dts' / (tree + '.dtb')
+    result = subprocess.run(
+        [str(build / 'u-boot'), '-d', str(dtb), '-c',
+         'usb start; usb tree; bootstage report; usb reset; bootstage report'],
+        cwd=tmp_path, check=True, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, timeout=30)
+    assert (b'sandbox keyboard' in result.stdout) == keyboard
+    reports = result.stdout.split(b'Timer summary in microseconds')[1:]
+    assert len(reports) == 2
+    for report in reports:
+        assert report.count(b'usb_start') == 1
+        assert report.count(b'usb_kbd') == int(keyboard)

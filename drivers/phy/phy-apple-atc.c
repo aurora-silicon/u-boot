@@ -4,9 +4,9 @@
  *
  * Copyright (C) The Asahi Linux Contributors
  *
- * The A18 Pro (T8140) USB2 register definitions and power sequences are derived
+ * The T8140 and T8132 USB2 register definitions and power sequences are derived
  * from the Linux Apple Type-C PHY driver (drivers/phy/apple/atc.c, author Sven
- * Peter), used under the BSD-2-Clause licence, and from the Aurora Silicon T8140
+ * Peter), used under the BSD-2-Clause licence, and from the Aurora Silicon USB2
  * additions to that driver. See Licenses/bsd-2-clause.txt for the redistribution
  * conditions and disclaimer, which also apply to binary distributions.
  */
@@ -78,6 +78,9 @@
 #define PIPEHANDLER_NONSELECTED_OVERRIDE 0x20
 #define  PIPEHANDLER_DUMMY_PHY_EN	BIT(15)
 
+#define PIPEHANDLER_USB2_CONFIG		0x44
+#define  PIPEHANDLER_USB2_CONFIG_EN	BIT(2)
+
 /* USB2 PHY */
 #define USB2PHY_USBCTL			0x00
 #define  USB2PHY_USBCTL_USB_MODE	0x7
@@ -94,6 +97,7 @@
 #define  USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL BIT(2)
 #define  USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
 #define  USB2PHY_SIG_HOST		(7 << 12)
+#define  USB2PHY_SIG_HOST_T8132		GENMASK(6, 4)
 #define USB2PHY_MISCTUNE		0x1c
 #define  USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
 #define  USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
@@ -215,17 +219,23 @@ static int atcphy_usb2_power_on(struct udevice *dev)
 	udelay(10);
 	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
 	udelay(10);
-	set32(priv->core + ATCPHY_EVT_USB2_CTL,
-	      ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
-	udelay(10);
+	if (priv->usb2phy_reg) {
+		set32(priv->core + ATCPHY_EVT_USB2_CTL,
+		      ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
+		udelay(10);
+	}
 	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
 	udelay(10);
 	clear32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
 	clear32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 
-	mdelay(ATCPHY_T8140_EUSB2_SETTLE_MS);
+	if (priv->usb2phy_reg)
+		mdelay(ATCPHY_T8140_EUSB2_SETTLE_MS);
 
 	writel(USB2PHY_USBCTL_RUN, priv->usb2phy + USB2PHY_USBCTL);
+
+	if (!priv->usb2phy_reg)
+		return 0;
 
 	/* Per-device eUSB2 defaults; the resets above cleared them. */
 	ret = atcphy_apply_tunable(dev, priv->usb2phy_reg,
@@ -576,4 +586,80 @@ U_BOOT_DRIVER(apple_atcphy_reset) = {
 	.remove = apple_atcphy_reset_remove,
 	.priv_auto = sizeof(struct apple_atcphy_priv),
 	.flags = DM_FLAG_OS_PREPARE,
+};
+
+/*
+ * On direct Type-C ports the USB2 and PIPE banks are independent of
+ * SuperSpeed common power. Keep the common block and lane routing intact.
+ * See Linux drivers/phy/apple/atc.c, atcphy_setup_pipehandler() and
+ * atcphy_usb2_set_mode(). The host role is sampled while USB2 is stopped.
+ */
+static int apple_usb2_assert(struct reset_ctl *rst)
+{
+	struct apple_atcphy_priv *priv = dev_get_priv(rst->dev);
+
+	atcphy_dwc3_reset_assert(priv);
+	atcphy_usb2_power_off(priv);
+
+	return 0;
+}
+
+static int apple_usb2_deassert(struct reset_ctl *rst)
+{
+	struct apple_atcphy_priv *priv = dev_get_priv(rst->dev);
+	int ret;
+
+	set32(priv->pipehandler + PIPEHANDLER_USB2_CONFIG,
+	      PIPEHANDLER_USB2_CONFIG_EN);
+	atcphy_setup_pipehandler_dummy(priv);
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST_T8132);
+	ret = atcphy_usb2_power_on(rst->dev);
+	if (ret)
+		return ret;
+
+	atcphy_dwc3_reset_deassert(priv);
+
+	return 0;
+}
+
+static const struct reset_ops apple_usb2_reset_ops = {
+	.of_xlate = apple_atcphy_reset_of_xlate,
+	.rst_assert = apple_usb2_assert,
+	.rst_deassert = apple_usb2_deassert,
+};
+
+static int apple_usb2_probe(struct udevice *dev)
+{
+	struct apple_atcphy_priv *priv = dev_get_priv(dev);
+	struct udevice *child;
+	fdt_size_t size;
+
+	priv->pipehandler = dev_read_addr_size_name_ptr(dev, "pipehandler", &size);
+	if (!priv->pipehandler || !IS_ALIGNED((uintptr_t)priv->pipehandler, sizeof(u32)) ||
+	    size < PIPEHANDLER_USB2_CONFIG + sizeof(u32))
+		return -EINVAL;
+
+	priv->usb2phy = dev_read_addr_size_name_ptr(dev, "usb2phy", &size);
+	if (!priv->usb2phy || !IS_ALIGNED((uintptr_t)priv->usb2phy, sizeof(u32)) ||
+	    size < USB2PHY_MISCTUNE + sizeof(u32))
+		return -EINVAL;
+
+	return device_bind(dev, &apple_atcphy_driver, "apple-atcphy", NULL,
+			   dev_ofnode(dev), &child);
+}
+
+static const struct udevice_id apple_usb2_phy_ids[] = {
+	{ .compatible = "apple,t8132-atcphy" },
+	{ }
+};
+
+U_BOOT_DRIVER(apple_usb2_reset) = {
+	.name = "apple-usb2-reset",
+	.id = UCLASS_RESET,
+	.of_match = apple_usb2_phy_ids,
+	.ops = &apple_usb2_reset_ops,
+	.probe = apple_usb2_probe,
+	.priv_auto = sizeof(struct apple_atcphy_priv),
+	/* The host still needs its PHY and reset during the first remove pass. */
+	.flags = DM_FLAG_OS_PREPARE | DM_FLAG_VITAL,
 };

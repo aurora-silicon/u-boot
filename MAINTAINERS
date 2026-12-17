@@ -151,11 +151,13 @@ F:	drivers/pinctrl/pinctrl-apple.c
 F:	drivers/power/domain/apple-pmgr.c
 F:	drivers/serial/serial_apple_dockchannel.c
 F:	drivers/spi/apple_spi.c
+F:	drivers/usb/host/xhci-apple.c
 F:	drivers/usb/host/xhci-pci-asmedia.c
 F:	drivers/watchdog/apple_wdt.c
 F:	include/configs/apple.h
 F:	test/py/tests/test_apple_keyboard_preboot.py
 F:	test/py/tests/test_apple_nvme_shutdown.py
+F:	test/py/tests/test_apple_usb2.py
 
 ARM
 M:	Tom Rini <trini@konsulko.com>

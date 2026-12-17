@@ -54,6 +54,8 @@ static struct phy_counts *phy_get_counts(struct phy *phy)
 		return NULL;
 
 	uc_priv = dev_get_uclass_priv(phy->dev);
+	if (!uc_priv)
+		return NULL;
 	list_for_each_entry(counts, uc_priv, list)
 		if (counts->id == phy->id)
 			return counts;

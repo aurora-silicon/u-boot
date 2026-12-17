@@ -226,6 +226,9 @@ static int xhci_dwc3_probe(struct udevice *dev)
 static int xhci_dwc3_remove(struct udevice *dev)
 {
 	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	int ret;
+
+	ret = xhci_deregister(dev);
 
 	dwc3_shutdown_phy(dev, &plat->phys);
 
@@ -233,11 +236,12 @@ static int xhci_dwc3_remove(struct udevice *dev)
 
 	reset_release_bulk(&plat->resets);
 
-	return xhci_deregister(dev);
+	return ret;
 }
 
 static const struct udevice_id xhci_dwc3_ids[] = {
 	{ .compatible = "apple,t8103-dwc3" },
+	{ .compatible = "apple,t8152-dwc3" },
 	{ .compatible = "snps,dwc3" },
 	{ }
 };
@@ -251,6 +255,6 @@ U_BOOT_DRIVER(xhci_dwc3) = {
 	.ops = &xhci_usb_ops,
 	.priv_auto	= sizeof(struct xhci_ctrl),
 	.plat_auto	= sizeof(struct xhci_dwc3_plat),
-	.flags = DM_FLAG_ALLOC_PRIV_DMA,
+	.flags = DM_FLAG_OS_PREPARE | DM_FLAG_ALLOC_PRIV_DMA,
 };
 #endif

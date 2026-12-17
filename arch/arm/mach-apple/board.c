@@ -3,6 +3,7 @@
  * (C) Copyright 2021 Mark Kettenis <kettenis@openbsd.org>
  */
 
+#include <bootstage.h>
 #include <dm.h>
 #include <dm/uclass-internal.h>
 #include <command.h>
@@ -1785,13 +1786,18 @@ static bool apple_spi_keyboard_active(void)
 static void apple_typec_late_init(bool start_keyboard)
 {
 	bool ready = false;
+	bool spi_active;
 
 	if (IS_ENABLED(CONFIG_APPLE_MTP_KEYB) && IS_ENABLED(CONFIG_CMDLINE) &&
 	    start_keyboard)
 		ready = !run_command("mtpkbd start", 0);
 
+	spi_active = apple_spi_keyboard_active();
+	if (spi_active)
+		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "spikbd stdin");
+
 	if (!strcmp(env_get("preboot") ?: "", "usb start") &&
-	    (ready || apple_spi_keyboard_active()))
+	    (ready || spi_active))
 		env_set("preboot", "");
 }
 

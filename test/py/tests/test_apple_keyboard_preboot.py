@@ -54,7 +54,17 @@ static int probe_error, mux_error, checks, marks, commands;
 #define ofnode_null() 0
 #define dev_get_priv(d) (&state)
 #define dev_get_uclass_priv(d) (&keyboard)
-#define bootstage_mark_name(id, name) marks++
+static int spi_marks;
+#define bootstage_mark_name(id, name) record_mark(name)
+static void record_mark(const char *name)
+{
+    if (!strcmp(name, "spikbd stdin"))
+        spi_marks++;
+    else {
+        assert(!strcmp(name, "mtpkbd ready"));
+        marks++;
+    }
+}
 static int mtpkbd_bind_node(int node, struct udevice **out)
 {
     *out = node == 1 ? &helper : &kbd;
@@ -93,9 +103,10 @@ static int run_command(const char *cmd, int flags)
 static void check(bool start, const char *initial, const char *expected, int ready)
 {
     preboot = initial;
-    checks = commands = marks = 0;
+    checks = commands = marks = spi_marks = 0;
     state.ready = false;
     apple_typec_late_init(start);
+    assert(spi_marks == (mux[0] == &spi || mux[1] == &spi));
     assert(commands == start && marks == ready);
     assert(expected ? preboot && !strcmp(preboot, expected) : !preboot);
 }
@@ -104,6 +115,12 @@ int main(void)
     check(false, "usb start", "usb start", 0);
     mux[1] = &spi;
     check(false, "usb start", "", 0);
+    check(false, "echo custom", "echo custom", 0);
+    check(false, NULL, NULL, 0);
+    mux[0] = &spi;
+    mux[1] = &serial;
+    check(false, "usb start", "", 0);
+    mux[0] = &serial;
     mux[1] = &mtp;
     check(false, "usb start", "usb start", 0);
     check(true, "usb start", "usb start", 0);

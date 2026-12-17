@@ -133,6 +133,8 @@ static void *memalign(size_t alignment, size_t size)
 		return NULL;
 	return p;
 }
+struct apple_rtkit;
+int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate);
 ''' + body + r'''
 
 static u64 mgmt_hello(u32 min_ver, u32 max_ver)
@@ -248,7 +250,7 @@ static void test_t6050_sys_ep_mask(void)
 	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
 	push_rx(mgmt_epmap(0, 0x51f, true), APPLE_RTKIT_EP_MGMT);
 	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
-	assert(apple_rtkit_boot_with_sys_ep_mask(rtk, ~(u32)(BIT(2) | BIT(3) | BIT(10))) == 0);
+	assert(apple_rtkit_boot_retained_mtp(rtk) == 0);
 	/* INIT + HELLO_REPLY + EPMAP_REPLY + 3 STARTEP + SET_AP_PWR_STATE(ON) */
 	assert(tx_count == 7);
 	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[3].msg0) == APPLE_RTKIT_EP_CRASHLOG);
@@ -256,6 +258,41 @@ static void test_t6050_sys_ep_mask(void)
 	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[5].msg0) == APPLE_RTKIT_EP_OSLOG);
 
 	machine_compat = NULL;
+	apple_rtkit_free(rtk);
+}
+
+static void test_retained_power_order(void)
+{
+	struct mbox_chan chan = { 0 };
+	struct apple_rtkit *rtk = apple_rtkit_init(&chan, NULL, NULL, NULL);
+	u64 ap = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE) |
+		 FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_ON);
+
+	reset_mbox();
+	assert(apple_rtkit_boot_retained_mtp(rtk) == -ETIMEDOUT);
+	assert(tx_count == 1); /* No AP request before endpoint negotiation. */
+
+	reset_mbox();
+	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_epmap(0, 1, true), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+	assert(!apple_rtkit_boot_retained_mtp(rtk));
+	assert(tx_count == 3 && !now_us);
+
+	for (int ack = 0; ack <= 2; ack++) {
+		reset_mbox();
+		push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+		push_rx(mgmt_epmap(0, 1, true), APPLE_RTKIT_EP_MGMT);
+		if (ack)
+			push_rx(ap, APPLE_RTKIT_EP_MGMT);
+		if (ack == 2)
+			push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+		rx_delay[2] = TIMEOUT_1SEC_US + 1;
+		assert(apple_rtkit_boot_retained_mtp(rtk) == (ack == 2 ? 0 : -ETIMEDOUT));
+		assert(tx_count == 4 && tx_log[3].msg0 == ap);
+	}
+	assert(!apple_rtkit_set_ap_power(rtk, APPLE_RTKIT_PWR_STATE_ON));
+	assert(tx_count == 4);
 	apple_rtkit_free(rtk);
 }
 
@@ -300,6 +337,7 @@ static void test_free_null(void)
 int main(void)
 {
 	test_valid_boot();
+	test_retained_power_order();
 	test_epmap_overflow_and_duplicate_base();
 	test_inverted_hello_version_range();
 	test_t6050_sys_ep_mask();

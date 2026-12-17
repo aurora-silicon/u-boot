@@ -33,7 +33,7 @@ void apple_rtkit_free(struct apple_rtkit *rtk);
 int apple_rtkit_get_buffers(struct apple_rtkit *rtk,
 			   struct apple_rtkit_buffer *buffers, size_t count);
 int apple_rtkit_boot(struct apple_rtkit *rtk);
-int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *rtk, u32 system_eps);
+int apple_rtkit_boot_retained_mtp(struct apple_rtkit *rtk);
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate);
 int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout);
 int apple_rtkit_shutdown(struct apple_rtkit *rtk, int pwrstate);
@@ -47,6 +47,7 @@ void apple_rtkit_helper_input_failed(struct udevice *dev);
 
 ofnode apple_mtp_input(ofnode helper);
 bool apple_rtkit_helper_allowed(ofnode node);
+bool apple_rtkit_helper_live(ofnode node);
 #if IS_ENABLED(CONFIG_APPLE_MTP_KEYB)
 bool apple_rtkit_helper_keeps_running(ofnode node);
 bool apple_rtkit_helper_any_keeps_running(void);

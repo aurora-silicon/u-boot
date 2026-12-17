@@ -525,25 +525,18 @@ static int apple_atcphy_t8140_probe(struct udevice *dev)
 	return 0;
 }
 
+static int apple_atcphy_reset_bind(struct udevice *dev)
+{
+	struct udevice *child;
+
+	return device_bind(dev, &apple_atcphy_driver, "apple-atcphy", NULL,
+			   dev_ofnode(dev), &child);
+}
+
 static int apple_atcphy_reset_probe(struct udevice *dev)
 {
-	struct apple_atcphy_priv *priv = dev_get_priv(dev);
-	struct udevice *child;
-	int ret;
-
-	if (device_is_compatible(dev, "apple,t8140-atcphy")) {
-		ret = apple_atcphy_t8140_probe(dev);
-		if (ret)
-			return ret;
-	}
-
-	ret = device_bind(dev, &apple_atcphy_driver, "apple-atcphy", NULL,
-			  dev_ofnode(dev), &child);
-	if (ret) {
-		if (priv->usb2_only)
-			return atcphy_startup_failed(dev, ret);
-		return ret;
-	}
+	if (device_is_compatible(dev, "apple,t8140-atcphy"))
+		return apple_atcphy_t8140_probe(dev);
 
 	return 0;
 }
@@ -564,6 +557,7 @@ static const struct udevice_id apple_atcphy_ids[] = {
 	{ .compatible = "apple,t8103-atcphy" },
 	{ .compatible = "apple,t8122-atcphy" },
 	{ .compatible = "apple,t8140-atcphy" },
+	{ .compatible = "apple,t8152-atcphy" },
 	{ }
 };
 
@@ -572,8 +566,9 @@ U_BOOT_DRIVER(apple_atcphy_reset) = {
 	.id = UCLASS_RESET,
 	.of_match = apple_atcphy_ids,
 	.ops = &apple_atcphy_reset_ops,
+	.bind = apple_atcphy_reset_bind,
 	.probe = apple_atcphy_reset_probe,
 	.remove = apple_atcphy_reset_remove,
 	.priv_auto = sizeof(struct apple_atcphy_priv),
-	.flags = DM_FLAG_OS_PREPARE,
+	.flags = DM_FLAG_OS_PREPARE | DM_FLAG_VITAL,
 };

@@ -20,12 +20,14 @@ static int dev_pci_iommu_enable(struct udevice *dev)
 	struct udevice *dev_iommu;
 	u32 *iommu_map;
 	u32 iommu_map_mask, length, phandle, rid, rid_base;
-	int i, count, len, ret;
+	int i, count, len = -ENOENT, ret;
 
 	while (parent) {
-		len = dev_read_size(parent, "iommu-map");
-		if (len > 0)
-			break;
+		if (dev_has_ofnode(parent)) {
+			len = dev_read_size(parent, "iommu-map");
+			if (len > 0)
+				break;
+		}
 		parent = parent->parent;
 	}
 
@@ -79,13 +81,11 @@ int dev_iommu_enable(struct udevice *dev)
 	struct ofnode_phandle_args args;
 	struct udevice *dev_iommu;
 	const struct iommu_ops *ops;
-	int i, count, ret = 0;
+	int i, count = -ENOENT, ret = 0;
 
-	if (!dev_has_ofnode(dev))
-		return 0;
-
-	count = dev_count_phandle_with_args(dev, "iommus",
-					    "#iommu-cells", 0);
+	if (dev_has_ofnode(dev))
+		count = dev_count_phandle_with_args(dev, "iommus",
+						    "#iommu-cells", 0);
 	for (i = 0; i < count; i++) {
 		ret = dev_read_phandle_with_args(dev, "iommus",
 						 "#iommu-cells", 0, i, &args);

@@ -329,29 +329,18 @@ static bool apple_mtp_halted_for_os(void)
 }
 
 /*
- * Driver model enables the IOMMU before calling a driver's probe. Refuse
- * both bindings before either device can reprogram an OS-owned DART.
- * The original live-inventory helpers can pass their first session and
- * all its buffers to the OS without restarting the firmware.
+ * Driver model enables the IOMMU before calling a driver's probe. Check every
+ * live-handoff prerequisite before binding either the helper or keyboard so
+ * unsupported or OS-owned DARTs are left untouched.
  */
-static bool rtkit_helper_os_owned(ofnode node)
-{
-	return apple_rtkit_helper_keeps_running(node) &&
-	       !ofnode_device_is_compatible(node, "apple,t8112-mtp") &&
-	       !ofnode_device_is_compatible(node, "apple,t8122-mtp");
-}
-
-/* Both the helper and the keyboard check this before binding. */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
 	enum rtkit_helper_mode mode;
 	struct ofnode_phandle_args args, next;
 	int count, i;
 
-	if (rtkit_helper_os_owned(node))
-		return false;
 	if (!ofnode_device_is_compatible(node, "apple,mtp"))
-		return true;
+		return !apple_rtkit_helper_keeps_running(node);
 
 	/* Starting a second epoch can lose Linux input until the next boot. */
 	if (apple_mtp_halted_for_os())
@@ -365,7 +354,11 @@ bool apple_rtkit_helper_allowed(ofnode node)
 		return false;
 
 	mode = rtkit_helper_mode(node);
-	if (mode != RTKIT_LEGACY && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+	if (apple_rtkit_helper_live(node) && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+		return false;
+	if (apple_rtkit_helper_keeps_running(node) &&
+	    (args.args_count != 1 || !ofnode_valid(apple_mtp_input(node)) ||
+	     ofnode_stringlist_search(node, "reg-names", "sram") < 0))
 		return false;
 	if (count > 1) {
 		if (mode != RTKIT_RETAINED || args.args[0])
@@ -418,6 +411,19 @@ static int rtkit_helper_probe(struct udevice *dev)
 		ret = priv->dart ? apple_dart_retain_session(priv->dart) : -ENODEV;
 		if (ret) {
 			printf("MTP: DART retention unavailable (%d)\n", ret);
+			return ret;
+		}
+	} else if (rtkit_helper_inventory_handoff(dev)) {
+		fdt_size_t sram_size;
+
+		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
+		if (!ret &&
+		    (dev_read_addr_size_name(dev, "sram", &sram_size) == FDT_ADDR_T_NONE ||
+		     !sram_size))
+			ret = -EINVAL;
+		if (ret) {
+			apple_dart_release_bypass(priv->dart);
+			printf("MTP: live bypass handoff unavailable (%d)\n", ret);
 			return ret;
 		}
 	}

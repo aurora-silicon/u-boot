@@ -181,6 +181,10 @@ static int apple_pmgr_probe(struct udevice *dev)
 	if (priv->offset % sizeof(u32))
 		return -EINVAL;
 
+	/* A power-domain remove leaves its reset child bound for reprobe. */
+	if (!device_find_first_child_by_uclass(dev, UCLASS_RESET, &child))
+		return 0;
+
 	return device_bind(dev, &apple_reset_driver, "apple_reset", NULL,
 			   dev_ofnode(dev), &child);
 }

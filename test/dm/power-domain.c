@@ -5,6 +5,7 @@
 
 #include <dm.h>
 #include <malloc.h>
+#include <power-domain.h>
 #include <dm/test.h>
 #include <asm/power-domain.h>
 #include <test/test.h>
@@ -55,3 +56,28 @@ static int dm_test_power_domain(struct unit_test_state *uts)
 	return 0;
 }
 DM_TEST(dm_test_power_domain, UTF_SCAN_FDT);
+
+/* A later domain must not hide a failed dependency. */
+static int dm_test_power_domain_multi(struct unit_test_state *uts)
+{
+	struct udevice *provider, *consumer;
+
+	ut_assertok(uclass_get_device_by_name(UCLASS_POWER_DOMAIN,
+					      "power-domain", &provider));
+	ut_assertok(uclass_get_device_by_name(UCLASS_MISC,
+					      "power-domain-multi", &consumer));
+	ut_assertok(sandbox_power_domain_set_on_error(provider, 0, -ETIMEDOUT));
+	ut_asserteq(-ETIMEDOUT, dev_power_domain_on(consumer));
+	ut_asserteq(0, sandbox_power_domain_query(provider, 0));
+	ut_asserteq(0, sandbox_power_domain_query(provider, 1));
+
+	ut_assertok(sandbox_power_domain_set_on_error(provider, 0, 0));
+	ut_assertok(dev_power_domain_on(consumer));
+	ut_asserteq(1, sandbox_power_domain_query(provider, 0));
+	ut_asserteq(1, sandbox_power_domain_query(provider, 1));
+	ut_assertok(dev_power_domain_off(consumer));
+
+	return 0;
+}
+
+DM_TEST(dm_test_power_domain_multi, UTF_SCAN_FDT);

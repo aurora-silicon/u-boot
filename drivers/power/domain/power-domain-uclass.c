@@ -196,10 +196,13 @@ static int dev_power_domain_ctrl(struct udevice *dev, bool on)
 
 		if (ret)
 			return ret;
-		if (on)
+		if (on) {
 			ret = power_domain_on(&pd);
-		else
+			if (ret)
+				return ret;
+		} else {
 			ret = power_domain_off(&pd);
+		}
 	}
 
 	/*

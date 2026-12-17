@@ -1499,6 +1499,11 @@
 		power-domains = <&pwrdom 2>;
 	};
 
+	power-domain-multi {
+		compatible = "sandbox,power-domain-test";
+		power-domains = <&pwrdom 0>, <&pwrdom 1>;
+	};
+
 	pwm: pwm {
 		compatible = "sandbox,pwm";
 		#pwm-cells = <2>;

@@ -8,6 +8,7 @@
 #include <lmb.h>
 #include <log.h>
 #include <malloc.h>
+#include <linux/sizes.h>
 #include <dm/test.h>
 #include <test/lib.h>
 #include <test/test.h>
@@ -1060,6 +1061,41 @@ static int lib_test_lmb_ctxr_window(struct unit_test_state *uts)
 	return 0;
 }
 LIB_TEST(lib_test_lmb_ctxr_window, 0);
+
+/* The arm64 EFI stub trims alignment slack before freeing an image. */
+static int lib_test_lmb_ctxr_window_trim(struct unit_test_state *uts)
+{
+	const phys_addr_t win = 0x44000000;
+	const phys_size_t len = 9344 * SZ_4K;
+	const phys_size_t align[] = { SZ_64K, SZ_2M };
+	const u32 flags = LMB_NOOVERWRITE | LMB_NONOTIFY;
+	struct alist *mem, *used;
+	phys_addr_t addr = win;
+	struct lmb store;
+	int i;
+
+	ut_assertok(setup_lmb_test(uts, &store, &mem, &used));
+	ut_assertok(lmb_add(win, SZ_128M));
+	lmb_ctxr_window_init(win, SZ_128M);
+
+	for (i = 0; i < ARRAY_SIZE(align); ++i) {
+		phys_size_t slack = align[i] - SZ_4K;
+
+		ut_assertok(lmb_release_ctxr_window(win, len + slack));
+		ut_assertok(lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr,
+					  len + slack, flags));
+		ut_assertok(lmb_free(win + len, slack, LMB_NOOVERWRITE));
+		lmb_hold_ctxr_window(win + len, slack);
+		ut_asserteq(-ENOENT, lmb_release_ctxr_window(win, len));
+		ut_assertok(lmb_free(win, len, LMB_NOOVERWRITE));
+		lmb_hold_ctxr_window(win, len);
+		ut_asserteq(1, used->count);
+	}
+	lmb_pop(&store);
+
+	return 0;
+}
+LIB_TEST(lib_test_lmb_ctxr_window_trim, 0);
 
 /* Only the part of a CTXR window that has RAM behind it is set aside */
 static int lib_test_lmb_ctxr_window_ram(struct unit_test_state *uts)

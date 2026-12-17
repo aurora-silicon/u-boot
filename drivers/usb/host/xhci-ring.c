@@ -1077,6 +1077,7 @@ int xhci_ctrl_tx(struct usb_device *udev, unsigned long pipe,
 	struct xhci_ring *ep_ring;
 	union xhci_trb *event;
 	u32 remainder;
+	bool status_stage = false, short_packet;
 
 	debug("req=%u (%#x), type=%u (%#x), value=%u (%#x), index=%u\n",
 		req->request, req->request,
@@ -1241,36 +1242,34 @@ again_ctrl:
 	BUG_ON(TRB_TO_SLOT_ID(field) != slot_id);
 	BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
 
-	record_transfer_result(udev, event, length);
+	field = le32_to_cpu(event->trans_event.transfer_len);
+	short_packet = GET_COMP_CODE(field) == COMP_SHORT_TX;
+	/* Only a failed status stage changes the short read's result. */
+	if (!status_stage) {
+		record_transfer_result(udev, event, length);
+	} else if (GET_COMP_CODE(field) != COMP_SUCCESS) {
+		int unused;
+
+		record_transfer_result_raw(event, 0, &udev->status, &unused);
+	}
 	xhci_acknowledge_event(ctrl);
 	if (udev->status == USB_ST_STALLED) {
 		reset_ep(udev, ep_index);
-		if (!iommu_dma_mapping_error(buf_64))
+		if (!status_stage && !iommu_dma_mapping_error(buf_64))
 			xhci_dma_unmap(ctrl, buf_64, length);
 		return -EPIPE;
 	}
 
 	/* Invalidate buffer to make it available to usb-core */
-	if (length > 0) {
+	if (!status_stage && length > 0) {
 		xhci_inval_cache((uintptr_t)buffer, length);
 		xhci_dma_unmap(ctrl, buf_64, length);
 	}
 
-	if (GET_COMP_CODE(le32_to_cpu(event->trans_event.transfer_len))
-			== COMP_SHORT_TX) {
-		/* Short data stage, clear up additional status stage event */
-again_ctrl_status:
-		event = xhci_wait_for_event(ctrl, TRB_TRANSFER);
-		if (!event)
-			goto abort;
-		field = le32_to_cpu(event->trans_event.flags);
-		if ((TRB_TO_SLOT_ID(field) != slot_id ||
-		     TRB_TO_EP_INDEX(field) != ep_index) &&
-		    xhci_stash_int_event(ctrl, event))
-			goto again_ctrl_status;
-		BUG_ON(TRB_TO_SLOT_ID(field) != slot_id);
-		BUG_ON(TRB_TO_EP_INDEX(field) != ep_index);
-		xhci_acknowledge_event(ctrl);
+	if (short_packet && !status_stage) {
+		/* The status TRB has its own completion, which can fail. */
+		status_stage = true;
+		goto again_ctrl;
 	}
 
 	return (udev->status != USB_ST_NOT_PROC) ? 0 : -1;

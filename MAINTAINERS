@@ -1970,6 +1970,7 @@ S:	Maintained
 T:	git https://source.denx.de/u-boot/custodians/u-boot-usb.git topic-xhci
 F:	drivers/usb/host/xhci*
 F:	include/usb/xhci.h
+F:	test/py/tests/test_xhci_control.py
 
 UTHREAD
 M:	Jerome Forissier <jerome.forissier@arm.com>

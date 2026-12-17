@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0+
-"""Exercise the Apple board's USB preboot decision with actual flat trees."""
+"""Run the Apple preboot decision through the MTP command and input mux."""
 
 from pathlib import Path
 import subprocess
@@ -8,27 +8,67 @@ import subprocess
 def test_apple_keyboard_preboot(tmp_path):
     root = Path(__file__).resolve().parents[3]
     board = (root / 'arch/arm/mach-apple/board.c').read_text()
-    start = board.index('static bool apple_has_keyboard_transport(')
-    end = board.index('\n}', board.index('static void apple_typec_late_init(', start))
-    source = board[start:end + 2]
-    fdt = (root / 'lib/fdtdec.c').read_text()
-    start = fdt.index('int fdtdec_get_is_enabled(')
-    enabled = fdt[start:fdt.index('\n}', start) + 2]
+    driver = (root / 'drivers/input/apple_mtp_kbd.c').read_text()
+
+    def function(text, name):
+        start = text.index(name)
+        return text[start:text.index('\n}', start) + 2] + '\n'
+
     harness = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
-#include <libfdt.h>
-
+typedef unsigned long ulong;
 typedef int ofnode;
-static char blob[4096] __attribute__((aligned(8)));
-#define ofnode_valid(n) ((n) >= 0)
-#define ofnode_is_enabled(n) fdtdec_get_is_enabled(blob, n)
-#define ofnode_get_parent(n) fdt_parent_offset(blob, n)
-#define ofnode_for_each_compatible_node(n, c) \
-    for ((n) = fdt_node_offset_by_compatible(blob, -1, (c)); (n) >= 0; \
-         (n) = fdt_node_offset_by_compatible(blob, (n), (c)))
+struct cmd_tbl;
+struct udevice { int node; };
+struct stdio_dev { const char *name; struct udevice *priv; };
+struct apple_mtp_kbd_priv { bool ready; };
+struct keyboard_priv { int input; };
+static struct udevice helper, kbd;
+static struct stdio_dev serial = {"serial", NULL}, spi = {"spikbd", NULL};
+static struct stdio_dev mtp = {"mtpkbd", &kbd}, other = {"mtpkbd", &helper};
+static struct stdio_dev *mux[2] = {&serial, &serial};
+static struct apple_mtp_kbd_priv state;
+static struct keyboard_priv keyboard;
 static const char *preboot;
+static bool respond;
+static int probe_error, mux_error, checks, marks, commands;
+#define CONFIG_IS_ENABLED(x) 1
+#undef stdin
+#define stdin 0
+#define stdio_devices mux
+#define IS_ENABLED(x) 1
+#define CMD_RET_FAILURE 1
+#define CMD_RET_USAGE 2
+#define CMD_RET_SUCCESS 0
+#define MTP_STARTUP_WAIT_MS 3
+#define for_each_console_dev(i, file, d) for (i = 0; i < 2 && (d = mux[i]); i++)
+#define ofnode_for_each_compatible_node(n, c) for (n = 1; n; n = 0)
+#define ofnode_is_enabled(n) ((n) == 1)
+#define apple_rtkit_helper_allowed(n) ((n) == 1)
+#define apple_mtp_input(n) ((n) + 1)
+#define ofnode_valid(n) ((n) > 0)
+#define ofnode_null() 0
+#define dev_get_priv(d) (&state)
+#define dev_get_uclass_priv(d) (&keyboard)
+#define bootstage_mark_name(id, name) marks++
+static int mtpkbd_bind_node(int node, struct udevice **out)
+{
+    *out = node == 1 ? &helper : &kbd;
+    return 0;
+}
+static int device_probe(struct udevice *dev) { assert(dev == &kbd); return probe_error; }
+static int mtpkbd_add_stdin(void) { return mux_error; }
+static ulong get_timer(ulong start) { return checks - start; }
+static void apple_mtp_kbd_check(int *input)
+{
+    assert(input == &keyboard.input);
+    checks++;
+    state.ready = respond;
+}
 static const char *env_get(const char *key)
 {
     assert(!strcmp(key, "preboot"));
@@ -39,54 +79,57 @@ static void env_set(const char *key, const char *value)
     assert(!strcmp(key, "preboot"));
     preboot = value;
 }
-''' + enabled + '\n' + source + r'''
-
-static void check(const char *initial, const char *expected)
+''' + function(driver, 'static bool mtpkbd_is_stdin(') + function(
+        driver, 'static int do_mtpkbd(') + r'''
+static int run_command(const char *cmd, int flags)
+{
+    char *args[] = {"mtpkbd", "start"};
+    assert(!strcmp(cmd, "mtpkbd start") && !flags);
+    commands++;
+    return do_mtpkbd(NULL, 0, 2, args);
+}
+''' + function(board, 'static bool apple_spi_keyboard_active(') + function(
+        board, 'static void apple_typec_late_init(') + r'''
+static void check(bool start, const char *initial, const char *expected, int ready)
 {
     preboot = initial;
-    apple_typec_late_init();
-    if (!expected)
-        assert(!preboot);
-    else
-        assert(preboot && !strcmp(preboot, expected));
+    checks = commands = marks = 0;
+    state.ready = false;
+    apple_typec_late_init(start);
+    assert(commands == start && marks == ready);
+    assert(expected ? preboot && !strcmp(preboot, expected) : !preboot);
 }
-
 int main(void)
 {
-    const char *compat[] = {"apple,dockchannel-hid", "apple,spi-hid-transport"};
-
-    for (int i = 0; i < 2; ++i) {
-        assert(!fdt_create_empty_tree(blob, sizeof(blob)));
-        check("usb start", "usb start");
-        int bus = fdt_add_subnode(blob, 0, "bus");
-        assert(bus >= 0);
-        assert(!fdt_setprop_string(blob, bus, "status", "disabled"));
-        int hid = fdt_add_subnode(blob, bus, "hid");
-        assert(hid >= 0);
-        assert(!fdt_setprop_string(blob, hid, "compatible", compat[i]));
-        /* Desktop: the HID child inherits a disabled parent. */
-        check("usb start", "usb start");
-        assert(!fdt_delprop(blob, bus, "status"));
-        check("usb start", "");
-        check(NULL, NULL);
-        check("usb start; echo custom", "usb start; echo custom");
-        hid = fdt_path_offset(blob, "/bus/hid");
-        assert(hid >= 0);
-        assert(!fdt_setprop_string(blob, hid, "status", "disabled"));
-        check("usb start", "usb start");
-        /* Prepend a disabled match before a usable one. */
-        assert(!fdt_delprop(blob, hid, "status"));
-        hid = fdt_add_subnode(blob, bus, "first");
-        assert(hid >= 0);
-        assert(!fdt_setprop_string(blob, hid, "compatible", compat[i]));
-        assert(!fdt_setprop_string(blob, hid, "status", "disabled"));
-        check("usb start", "");
-    }
+    check(false, "usb start", "usb start", 0);
+    mux[1] = &spi;
+    check(false, "usb start", "", 0);
+    mux[1] = &mtp;
+    check(false, "usb start", "usb start", 0);
+    check(true, "usb start", "usb start", 0);
+    assert(checks == MTP_STARTUP_WAIT_MS);
+    respond = true;
+    check(true, "usb start", "", 1);
+    check(true, "usb start; echo custom", "usb start; echo custom", 1);
+    check(true, NULL, NULL, 1);
+    check(true, "", "", 1);
+    probe_error = -ENODEV;
+    check(true, "usb start", "usb start", 0);
+    assert(!checks);
+    probe_error = 0;
+    mux_error = -ENOMEM;
+    check(true, "usb start", "usb start", 0);
+    assert(checks == 1); /* Keep servicing discovery for Linux. */
+    mux_error = 0;
+    mux[1] = &serial;
+    check(true, "usb start", "usb start", 0);
+    mux[1] = &other;
+    check(true, "usb start", "usb start", 0);
 }
 '''
     c = tmp_path / 'preboot.c'
     binary = tmp_path / 'preboot'
     c.write_text(harness)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    str(c), '-lfdt', '-o', str(binary)], check=True)
+                    '-Wno-unused-parameter', str(c), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

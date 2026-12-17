@@ -413,7 +413,8 @@ static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
 	return 0;
 }
 
-int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *rtk, u32 system_eps)
+static int apple_rtkit_boot_common(struct apple_rtkit *rtk, u32 system_eps,
+				   bool retained_mtp)
 {
 	struct apple_mbox_msg msg;
 	int endpoints[256];
@@ -563,6 +564,20 @@ wait_epmap:
 	rtk->iop_pwr = APPLE_RTKIT_PWR_STATE_SLEEP;
 	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_QUIESCED;
 
+	ret = apple_rtkit_wait_pwr(rtk, &rtk->iop_pwr,
+				   APPLE_RTKIT_PWR_STATE_ON,
+				   APPLE_RTKIT_PWR_TIMEOUT_US);
+	if (!retained_mtp || ret != -ETIMEDOUT)
+		return ret;
+
+	/*
+	 * Some helpers only acknowledge IOP ON after AP ON. Signal readiness
+	 * once, without reissuing INIT or resetting the running helper.
+	 */
+	ret = apple_rtkit_set_ap_power(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	if (ret)
+		return ret;
+
 	return apple_rtkit_wait_pwr(rtk, &rtk->iop_pwr,
 				    APPLE_RTKIT_PWR_STATE_ON,
 				    APPLE_RTKIT_PWR_TIMEOUT_US);
@@ -570,7 +585,7 @@ wait_epmap:
 
 int apple_rtkit_boot(struct apple_rtkit *rtk)
 {
-	return apple_rtkit_boot_with_sys_ep_mask(rtk, ~0U);
+	return apple_rtkit_boot_common(rtk, ~0U, false);
 }
 
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate)
@@ -590,6 +605,12 @@ int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate)
 
 	return apple_rtkit_wait_pwr(rtk, &rtk->ap_pwr, pwrstate,
 				    APPLE_RTKIT_PWR_TIMEOUT_US);
+}
+
+int apple_rtkit_boot_retained_mtp(struct apple_rtkit *rtk)
+{
+	/* Leave debug, syslog and tracekit off across the OS boundary. */
+	return apple_rtkit_boot_common(rtk, ~(u32)(BIT(2) | BIT(3) | BIT(10)), true);
 }
 
 int apple_rtkit_shutdown(struct apple_rtkit *rtk, int pwrstate)

@@ -371,6 +371,9 @@ static int nvme_handoff_shmem_setup(void *cookie, struct apple_rtkit_buffer *buf
 		return -1;
 
 	size = ALIGN(buf->size, SZ_16K);
+	if (size < buf->size)
+		return -1;
+
 	if (lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_16K, &addr, size,
 			  LMB_NOOVERWRITE))
 		return -ENOMEM;
@@ -378,7 +381,7 @@ static int nvme_handoff_shmem_setup(void *cookie, struct apple_rtkit_buffer *buf
 	memset(buf->buffer, 0, size);
 	flush_dcache_range((ulong)buf->buffer, (ulong)buf->buffer + size);
 
-	if (!sart_add_allowed_region(priv->sart, buf->buffer, buf->size)) {
+	if (!sart_add_allowed_region(priv->sart, buf->buffer, size)) {
 		lmb_free(addr, size, LMB_NOOVERWRITE);
 		buf->buffer = NULL;
 		return -1;
@@ -430,15 +433,20 @@ int apple_nvme_fdt_fixup(void *blob)
 static int nvme_shmem_setup(void *cookie, struct apple_rtkit_buffer *buf)
 {
 	struct apple_nvme_priv *priv = (struct apple_nvme_priv *)cookie;
+	size_t size;
 
 	if (!buf || buf->dva || !buf->size)
 		return -1;
 
-	buf->buffer = memalign(SZ_16K, ALIGN(buf->size, SZ_16K));
+	size = ALIGN(buf->size, SZ_16K);
+	if (size < buf->size)
+		return -1;
+
+	buf->buffer = memalign(SZ_16K, size);
 	if (!buf->buffer)
 		return -ENOMEM;
 
-	if (!sart_add_allowed_region(priv->sart, buf->buffer, buf->size)) {
+	if (!sart_add_allowed_region(priv->sart, buf->buffer, size)) {
 		free(buf->buffer);
 		buf->buffer = NULL;
 		buf->size = 0;
@@ -458,7 +466,9 @@ static void nvme_shmem_destroy(void *cookie, struct apple_rtkit_buffer *buf)
 		return;
 
 	if (buf->buffer) {
-		sart_remove_allowed_region(priv->sart, buf->buffer, buf->size);
+		size_t size = ALIGN(buf->size, SZ_16K);
+
+		sart_remove_allowed_region(priv->sart, buf->buffer, size);
 		free(buf->buffer);
 		buf->buffer = NULL;
 		buf->size = 0;
@@ -760,8 +770,11 @@ static int apple_nvme_wake(struct udevice *dev)
 
 	priv->rtk = apple_rtkit_init(&priv->chan, priv, nvme_handoff_shmem_setup,
 				     NULL);
-	if (!priv->rtk)
+	if (!priv->rtk) {
+		sart_free(priv->sart);
+		priv->sart = NULL;
 		return -ENOMEM;
+	}
 
 	debug("%s: starting the RTKit session of the ANS (CC %#x CSTS %#x)\n",
 	      dev->name, readl(&priv->ndev.bar->cc),
@@ -831,6 +844,34 @@ static int apple_nvme_reset_ctrl(struct nvme_dev *ndev)
 	return 0;
 }
 
+static void apple_nvme_cleanup_boot(struct apple_nvme_priv *priv)
+{
+	u32 ctrl;
+	int qid;
+
+	ctrl = readl(priv->asc + REG_CPU_CTRL);
+	writel(ctrl & ~REG_CPU_CTRL_RUN, priv->asc + REG_CPU_CTRL);
+	readl(priv->asc + REG_CPU_CTRL);
+
+	if (priv->rtk) {
+		apple_rtkit_free(priv->rtk);
+		priv->rtk = NULL;
+	}
+
+	if (priv->sart) {
+		sart_free(priv->sart);
+		priv->sart = NULL;
+	}
+
+	reset_assert_bulk(&priv->resets);
+	reset_deassert_bulk(&priv->resets);
+
+	for (qid = 0; qid < NVME_Q_NUM; qid++) {
+		free(priv->tcbs[qid]);
+		priv->tcbs[qid] = NULL;
+	}
+}
+
 static int apple_nvme_boot(struct udevice *dev)
 {
 	struct apple_nvme_priv *priv = dev_get_priv(dev);
@@ -859,13 +900,15 @@ static int apple_nvme_boot(struct udevice *dev)
 	writel(ctrl | REG_CPU_CTRL_RUN, priv->asc + REG_CPU_CTRL);
 
 	priv->rtk = apple_rtkit_init(&priv->chan, priv, nvme_shmem_setup, nvme_shmem_destroy);
-	if (!priv->rtk)
-		return -ENOMEM;
+	if (!priv->rtk) {
+		ret = -ENOMEM;
+		goto err;
+	}
 
 	ret = apple_rtkit_boot(priv->rtk);
 	if (ret < 0) {
 		printf("%s: NVMe apple_rtkit_boot returned: %d\n", __func__, ret);
-		return ret;
+		goto err;
 	}
 
 	ret = readl_poll_sleep_timeout(priv->base + ANS_BOOT_STATUS, stat,
@@ -873,7 +916,8 @@ static int apple_nvme_boot(struct udevice *dev)
 				       500000);
 	if (ret < 0) {
 		printf("%s: NVMe firmware didn't boot\n", __func__);
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		goto err;
 	}
 
 	writel(ANS_LINEAR_SQ_CTRL_EN, priv->base + ANS_LINEAR_SQ_CTRL);
@@ -885,6 +929,34 @@ static int apple_nvme_boot(struct udevice *dev)
 	writel(0, priv->base + ANS_MODESEL);
 
 	return 0;
+
+err:
+	apple_nvme_cleanup_boot(priv);
+	return ret;
+}
+
+static void apple_nvme_cleanup_probe(struct udevice *dev)
+{
+	struct apple_nvme_priv *priv = dev_get_priv(dev);
+	int err;
+
+	if ((readl(&priv->ndev.bar->cc) & NVME_CC_ENABLE) &&
+	    (readl(&priv->ndev.bar->csts) & NVME_CSTS_RDY)) {
+		err = nvme_shutdown(dev);
+		if (err)
+			printf("%s: ANS controller shutdown failed (%d)\n",
+			       dev->name, err);
+	}
+
+	if (priv->rtk) {
+		err = apple_rtkit_shutdown(priv->rtk,
+					   APPLE_RTKIT_PWR_STATE_SLEEP);
+		if (err)
+			printf("%s: ANS sleep not acknowledged (%d)\n",
+			       dev->name, err);
+	}
+
+	apple_nvme_cleanup_boot(priv);
 }
 
 /*
@@ -948,8 +1020,12 @@ static int apple_nvme_probe(struct udevice *dev)
 	}
 
 	ret = nvme_init(dev);
-	if (ret && priv->hw->post_m4)
-		apple_nvme_adopt_failed = true;
+	if (ret) {
+		if (priv->hw->post_m4)
+			apple_nvme_adopt_failed = true;
+		else
+			apple_nvme_cleanup_probe(dev);
+	}
 
 	return ret;
 }

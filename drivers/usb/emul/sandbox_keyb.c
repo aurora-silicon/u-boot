@@ -16,7 +16,8 @@
  */
 
 enum {
-	SANDBOX_KEYB_EP_IN		= 1,	/* endpoints */
+	SANDBOX_KEYB_EP_IN		= 1,
+	SANDBOX_INTF1_EP_IN		= 2,
 };
 
 enum cmd_phase {
@@ -136,12 +137,18 @@ static struct usb_endpoint_descriptor keyb_endpoint1_in = {
 	.bLength		= USB_DT_ENDPOINT_SIZE,
 	.bDescriptorType	= USB_DT_ENDPOINT,
 
-	.bEndpointAddress	= SANDBOX_KEYB_EP_IN | USB_ENDPOINT_DIR_MASK,
+	.bEndpointAddress	= SANDBOX_INTF1_EP_IN | USB_ENDPOINT_DIR_MASK,
 	.bmAttributes		= USB_ENDPOINT_XFER_BULK |
 					USB_ENDPOINT_XFER_ISOC,
 	.wMaxPacketSize		= __constant_cpu_to_le16(8),
 	.bInterval		= 0xa,
 };
+
+void sandbox_usb_keyb_swap_interfaces(void)
+{
+	swap(keyb_interface0.bInterfaceProtocol, keyb_interface1.bInterfaceProtocol);
+	swap(keyb_report0, keyb_report1);
+}
 
 static void *keyb_desc_list[] = {
 	&keyb_device_desc,
@@ -189,6 +196,11 @@ static int sandbox_keyb_interrupt(struct udevice *dev, struct usb_device *udev,
 {
 	struct sandbox_keyb_priv *priv = dev_get_priv(dev);
 	uint8_t *data = buffer;
+
+	if (usb_pipeendpoint(pipe) !=
+	    (keyb_interface0.bInterfaceProtocol == USB_PROT_HID_KEYBOARD ?
+	     SANDBOX_KEYB_EP_IN : SANDBOX_INTF1_EP_IN))
+		return -EIO;
 
 	memset(data, '\0', length);
 	if (length < USB_KBD_BOOT_REPORT_SIZE)

@@ -497,6 +497,9 @@ struct usb_device_id {
 #define USB_DEVICE_ID_MATCH_NONE		0x0800
 #define USB_DEVICE_ID_MATCH_ALL			0x07ff
 
+/* Driver probes all active interfaces if interface zero has no driver. */
+#define USB_DEVICE_ID_MATCH_ACTIVE_INTF		0x1000
+
 /**
  * struct usb_driver_entry - Matches a driver to its usb_device_ids
  * @driver: Driver to use

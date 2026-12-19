@@ -191,6 +191,14 @@ config TPM2_MMIO
 	  to the device using the standard TPM Interface Specification (TIS)
 	  protocol.
 
+config TPM2_APPLE_GL2
+	bool "Apple Silicon Aura GL2 fTPM 2.0 Interface"
+	depends on TPM_V2 && ARCH_APPLE
+	help
+	  Pre-OS TPM 2.0 driver for Aura's resident GL2 fTPM carveout on Apple
+	  Silicon. Enables EFI_TCG2_PROTOCOL so U-Boot and EFI bootloaders
+	  extend Aura's PCRs and TCG 2.0 event log seamlessly into Linux.
+
 config TPM2_EVENT_LOG_SIZE
 	int "EventLog size"
 	depends on TPM_V2

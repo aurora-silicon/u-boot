@@ -7,6 +7,7 @@
 #include <dm/device.h>
 #include <mailbox.h>
 #include <malloc.h>
+#include <time.h>
 
 #include <asm/arch/rtkit.h>
 #include <linux/apple-mailbox.h>
@@ -65,6 +66,7 @@
 #define APPLE_RTKIT_BUFFER_REQUEST_IOVA GENMASK(43, 0)
 
 #define TIMEOUT_1SEC_US 1000000
+#define APPLE_RTKIT_PWR_TIMEOUT_US (5 * TIMEOUT_1SEC_US)
 
 struct apple_rtkit {
 	struct mbox_chan *chan;
@@ -322,6 +324,30 @@ int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout)
 	}
 }
 
+static int apple_rtkit_wait_pwr(struct apple_rtkit *rtk, const int *state,
+				int target, ulong timeout_us)
+{
+	ulong start = timer_get_us();
+
+	while (*state != target) {
+		ulong elapsed = timer_get_us() - start;
+		ulong remaining;
+		int ret;
+
+		if (elapsed >= timeout_us)
+			return -ETIMEDOUT;
+		remaining = timeout_us - elapsed;
+		/* ANS may be silent while saving its context before sleep. */
+		if (target != APPLE_RTKIT_PWR_STATE_SLEEP)
+			remaining = min_t(ulong, remaining, TIMEOUT_1SEC_US);
+		ret = apple_rtkit_poll(rtk, remaining);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
 /*
  * T6050: start the system endpoints the way m1n1 and Linux do there: debug,
  * crashlog, syslog, ioreport, oslog in that order, and nothing else.  Wait
@@ -358,11 +384,11 @@ static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
 	rtk->iop_pwr = APPLE_RTKIT_PWR_STATE_SLEEP;
 	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_QUIESCED;
 
-	while (rtk->iop_pwr != APPLE_RTKIT_PWR_STATE_ON) {
-		ret = apple_rtkit_poll(rtk, TIMEOUT_1SEC_US);
-		if (ret < 0)
-			return ret;
-	}
+	ret = apple_rtkit_wait_pwr(rtk, &rtk->iop_pwr,
+				   APPLE_RTKIT_PWR_STATE_ON,
+				   APPLE_RTKIT_PWR_TIMEOUT_US);
+	if (ret < 0)
+		return ret;
 
 	msg.msg0 = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE) |
 		FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_ON);
@@ -387,7 +413,8 @@ static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
 	return 0;
 }
 
-int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *rtk, u32 system_eps)
+static int apple_rtkit_boot_common(struct apple_rtkit *rtk, u32 system_eps,
+				   bool retained_mtp)
 {
 	struct apple_mbox_msg msg;
 	int endpoints[256];
@@ -537,18 +564,28 @@ wait_epmap:
 	rtk->iop_pwr = APPLE_RTKIT_PWR_STATE_SLEEP;
 	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_QUIESCED;
 
-	while (rtk->iop_pwr != APPLE_RTKIT_PWR_STATE_ON) {
-		ret = apple_rtkit_poll(rtk, TIMEOUT_1SEC_US);
-		if (ret < 0)
-			return ret;
-	}
+	ret = apple_rtkit_wait_pwr(rtk, &rtk->iop_pwr,
+				   APPLE_RTKIT_PWR_STATE_ON,
+				   APPLE_RTKIT_PWR_TIMEOUT_US);
+	if (!retained_mtp || ret != -ETIMEDOUT)
+		return ret;
 
-	return 0;
+	/*
+	 * Some helpers only acknowledge IOP ON after AP ON. Signal readiness
+	 * once, without reissuing INIT or resetting the running helper.
+	 */
+	ret = apple_rtkit_set_ap_power(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	if (ret)
+		return ret;
+
+	return apple_rtkit_wait_pwr(rtk, &rtk->iop_pwr,
+				    APPLE_RTKIT_PWR_STATE_ON,
+				    APPLE_RTKIT_PWR_TIMEOUT_US);
 }
 
 int apple_rtkit_boot(struct apple_rtkit *rtk)
 {
-	return apple_rtkit_boot_with_sys_ep_mask(rtk, ~0U);
+	return apple_rtkit_boot_common(rtk, ~0U, false);
 }
 
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate)
@@ -566,13 +603,14 @@ int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate)
 	if (ret < 0)
 		return ret;
 
-	while (rtk->ap_pwr != pwrstate) {
-		ret = apple_rtkit_poll(rtk, TIMEOUT_1SEC_US);
-		if (ret < 0)
-			return ret;
-	}
+	return apple_rtkit_wait_pwr(rtk, &rtk->ap_pwr, pwrstate,
+				    APPLE_RTKIT_PWR_TIMEOUT_US);
+}
 
-	return 0;
+int apple_rtkit_boot_retained_mtp(struct apple_rtkit *rtk)
+{
+	/* Leave debug, syslog and tracekit off across the OS boundary. */
+	return apple_rtkit_boot_common(rtk, ~(u32)(BIT(2) | BIT(3) | BIT(10)), true);
 }
 
 int apple_rtkit_shutdown(struct apple_rtkit *rtk, int pwrstate)
@@ -593,11 +631,6 @@ int apple_rtkit_shutdown(struct apple_rtkit *rtk, int pwrstate)
 	if (ret < 0)
 		return ret;
 
-	while (rtk->iop_pwr != pwrstate) {
-		ret = apple_rtkit_poll(rtk, TIMEOUT_1SEC_US);
-		if (ret < 0)
-			return ret;
-	}
-
-	return 0;
+	return apple_rtkit_wait_pwr(rtk, &rtk->iop_pwr, pwrstate,
+				    APPLE_RTKIT_PWR_TIMEOUT_US);
 }

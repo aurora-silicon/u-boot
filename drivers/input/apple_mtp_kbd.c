@@ -419,17 +419,6 @@ static int apple_mtp_kbd_check(struct input_config *input)
 	return 0;
 }
 
-/* Whether the keyboard's helper is a T8142 MTP. */
-static bool apple_mtp_kbd_t8142(struct udevice *dev)
-{
-	u32 phandle;
-
-	if (dev_read_u32(dev, "apple,helper-cpu", &phandle) < 0)
-		return false;
-	return ofnode_device_is_compatible(ofnode_get_by_phandle(phandle),
-					   "apple,t8142-mtp");
-}
-
 /* Whether the keyboard's helper goes to the OS in the retained form. */
 static bool apple_mtp_kbd_retained(struct udevice *dev)
 {
@@ -476,16 +465,8 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	u32 rx_irq;
 	fdt_addr_t reg;
 
-	/*
-	 * iBoot starts the T8142 MTP before the OS, and its firmware cannot be
-	 * started again once U-Boot shuts it down, so it is left to the OS
-	 * untouched. An MTP handed to the OS halted (J604, J715) is left alone
-	 * too.
-	 * Leave the T6020 MTP to the OS too, since its 27.2 stub firmware
-	 * crashes on restart if U-Boot starts and stops the helper.
-	 * Retained helpers stay running during discovery replay.
-	 */
-	if (apple_mtp_kbd_t8142(dev) || of_machine_is_compatible("apple,t6020"))
+	/* This legacy helper cannot survive a stop and restart by the OS. */
+	if (of_machine_is_compatible("apple,t6020"))
 		return -ENODEV;
 	priv->j713 = apple_mtp_kbd_retained(dev);
 	if (priv->j713) {
@@ -747,6 +728,20 @@ static int mtpkbd_bind_node(ofnode node, struct udevice **devp)
 	return lists_bind_fdt(parent, node, devp, NULL, false);
 }
 
+/* A successful mux update can still leave only the serial console. */
+static bool mtpkbd_is_stdin(struct udevice *kbd)
+{
+	struct stdio_dev *sdev;
+	int i;
+
+	for_each_console_dev(i, stdin, sdev) {
+		if (sdev->priv == kbd)
+			return true;
+	}
+
+	return false;
+}
+
 /* Preserve all configured inputs and avoid duplicate mtpkbd entries. */
 static int mtpkbd_add_stdin(void)
 {
@@ -817,12 +812,13 @@ static int do_mtpkbd(struct cmd_tbl *cmdtp, int flag, int argc,
 	}
 
 	ret = mtpkbd_add_stdin();
-	if (ret) {
+	if (!ret && !mtpkbd_is_stdin(kbd))
+		ret = -ENODEV;
+	if (ret)
 		printf("mtpkbd: cannot update stdin (%d)\n", ret);
-		return CMD_RET_FAILURE;
-	}
 
 	/*
+	 * Even if console setup failed, Linux needs the discovery packets.
 	 * The MTP only finishes starting while something services it. Autoboot
 	 * without a countdown goes straight to the boot scan, so service it here
 	 * until the keyboard is ready: then a key can stop autoboot, GRUB gets
@@ -835,14 +831,16 @@ static int do_mtpkbd(struct cmd_tbl *cmdtp, int flag, int argc,
 
 		while (!priv->ready && get_timer(start) < MTP_STARTUP_WAIT_MS)
 			apple_mtp_kbd_check(&uc_priv->input);
-		if (priv->ready)
-			bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "mtpkbd ready");
-		else
+		if (!priv->ready) {
 			printf("mtpkbd: keyboard not ready after %u ms\n",
 			       MTP_STARTUP_WAIT_MS);
+			return CMD_RET_FAILURE;
+		}
+		if (!ret)
+			bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "mtpkbd ready");
 	}
 
-	return CMD_RET_SUCCESS;
+	return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
 }
 
 U_BOOT_CMD(mtpkbd, 2, 0, do_mtpkbd,

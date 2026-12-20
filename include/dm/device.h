@@ -202,7 +202,10 @@ struct udevice {
 	u64 dma_size;
 #endif
 #if CONFIG_IS_ENABLED(IOMMU)
+#define DM_MAX_IOMMUS	4
 	struct udevice *iommu;
+	struct udevice *iommus[DM_MAX_IOMMUS];
+	int num_iommus;
 #endif
 };
 

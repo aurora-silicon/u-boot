@@ -1263,7 +1263,9 @@ static int xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 				| 0x01, &ctrl->hub_desc.wHubCharacteristics);
 
 	if (xhci_start(hcor)) {
-		xhci_reset(hcor);
+		/* Release DMA buffers only after the controller has reset. */
+		if (!xhci_reset(hcor))
+			xhci_cleanup(ctrl);
 		return -ENODEV;
 	}
 
@@ -1278,11 +1280,14 @@ static int xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	return 0;
 }
 
-static int xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
+int xhci_stop(struct xhci_ctrl *ctrl)
 {
 	u32 temp;
+	int ret;
 
-	xhci_reset(ctrl->hcor);
+	ret = xhci_reset(ctrl->hcor);
+	if (ret)
+		return ret;
 
 	debug("// Disabling event ring interrupts\n");
 	temp = xhci_readl(&ctrl->hcor->or_usbsts);
@@ -1468,7 +1473,7 @@ int xhci_deregister(struct udevice *dev)
 {
 	struct xhci_ctrl *ctrl = dev_get_priv(dev);
 
-	xhci_lowlevel_stop(ctrl);
+	xhci_stop(ctrl);
 	xhci_cleanup(ctrl);
 
 	return 0;

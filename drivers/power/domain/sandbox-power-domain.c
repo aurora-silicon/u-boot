@@ -14,6 +14,7 @@
 
 struct sandbox_power_domain {
 	bool on[SANDBOX_POWER_DOMAINS];
+	int on_error[SANDBOX_POWER_DOMAINS];
 };
 
 static int sandbox_power_domain_request(struct power_domain *power_domain)
@@ -38,6 +39,9 @@ static int sandbox_power_domain_on(struct power_domain *power_domain)
 	struct sandbox_power_domain *sbr = dev_get_priv(power_domain->dev);
 
 	debug("%s(power_domain=%p)\n", __func__, power_domain);
+
+	if (sbr->on_error[power_domain->id])
+		return sbr->on_error[power_domain->id];
 
 	sbr->on[power_domain->id] = true;
 
@@ -68,7 +72,7 @@ static int sandbox_power_domain_probe(struct udevice *dev)
 
 	debug("%s(dev=%p)\n", __func__, dev);
 
-	plat->subdomains = 1;
+	plat->subdomains = SANDBOX_POWER_DOMAINS;
 
 	return 0;
 }
@@ -105,4 +109,17 @@ int sandbox_power_domain_query(struct udevice *dev, unsigned long id)
 		return -EINVAL;
 
 	return sbr->on[id];
+}
+
+int sandbox_power_domain_set_on_error(struct udevice *dev, unsigned long id,
+				      int err)
+{
+	struct sandbox_power_domain *sbr = dev_get_priv(dev);
+
+	if (id >= SANDBOX_POWER_DOMAINS)
+		return -EINVAL;
+
+	sbr->on_error[id] = err;
+
+	return 0;
 }

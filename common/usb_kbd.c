@@ -6,6 +6,7 @@
  * Part of this source has been derived from the Linux USB
  * project.
  */
+#include <bootstage.h>
 #include <console.h>
 #include <dm.h>
 #include <env.h>
@@ -137,8 +138,13 @@ extern int __maybe_unused net_busy_flag;
 /* The period of time between two calls of usb_kbd_testc(). */
 static unsigned long kbd_testc_tms;
 
+#define USB_KBD_MAX_DEVS	8
+static struct usb_device *usb_kbd_devs[USB_KBD_MAX_DEVS];
+static int usb_kbd_count;
+
 int usb_kbd_remove_for_test(void)
 {
+	usb_kbd_count = 0;
 	return console_remove_by_name(DEVNAME);
 }
 
@@ -412,9 +418,8 @@ static inline void usb_kbd_poll_for_event(struct usb_device *dev)
 /* test if a character is in the queue */
 static int usb_kbd_testc(struct stdio_dev *sdev)
 {
-	struct stdio_dev *dev;
-	struct usb_device *usb_kbd_dev;
 	struct usb_kbd_pdata *data;
+	int i;
 
 	/*
 	 * Polling the keyboard for an event can take dozens of milliseconds.
@@ -441,40 +446,44 @@ static int usb_kbd_testc(struct stdio_dev *sdev)
 		poll_delay = 0;
 #endif
 
-	dev = stdio_get_by_name(sdev->name);
-	usb_kbd_dev = (struct usb_device *)dev->priv;
-	data = usb_kbd_dev->privptr;
-
 	if (get_timer(kbd_testc_tms) >= poll_delay) {
-		usb_kbd_poll_for_event(usb_kbd_dev);
+		for (i = 0; i < usb_kbd_count; i++)
+			usb_kbd_poll_for_event(usb_kbd_devs[i]);
 		kbd_testc_tms = get_timer(0);
 	}
 
-	return !(data->usb_in_pointer == data->usb_out_pointer);
+	for (i = 0; i < usb_kbd_count; i++) {
+		data = usb_kbd_devs[i]->privptr;
+		if (data->usb_in_pointer != data->usb_out_pointer)
+			return 1;
+	}
+
+	return 0;
 }
 
 /* gets the character from the queue */
 static int usb_kbd_getc(struct stdio_dev *sdev)
 {
-	struct stdio_dev *dev;
-	struct usb_device *usb_kbd_dev;
 	struct usb_kbd_pdata *data;
+	int i;
 
-	dev = stdio_get_by_name(sdev->name);
-	usb_kbd_dev = (struct usb_device *)dev->priv;
-	data = usb_kbd_dev->privptr;
+	for (;;) {
+		for (i = 0; i < usb_kbd_count; i++) {
+			data = usb_kbd_devs[i]->privptr;
+			if (data->usb_in_pointer != data->usb_out_pointer) {
+				if (data->usb_out_pointer == USB_KBD_BUFFER_LEN - 1)
+					data->usb_out_pointer = 0;
+				else
+					data->usb_out_pointer++;
 
-	while (data->usb_in_pointer == data->usb_out_pointer) {
+				return data->usb_kbd_buffer[data->usb_out_pointer];
+			}
+		}
+
 		schedule();
-		usb_kbd_poll_for_event(usb_kbd_dev);
+		for (i = 0; i < usb_kbd_count; i++)
+			usb_kbd_poll_for_event(usb_kbd_devs[i]);
 	}
-
-	if (data->usb_out_pointer == USB_KBD_BUFFER_LEN - 1)
-		data->usb_out_pointer = 0;
-	else
-		data->usb_out_pointer++;
-
-	return data->usb_kbd_buffer[data->usb_out_pointer];
 }
 
 /* probes the USB device dev for keyboard type. */
@@ -583,8 +592,9 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 	if (usb_get_report(dev, iface->desc.bInterfaceNumber,
 			   1, 0, data->new, USB_KBD_BOOT_REPORT_SIZE) < 0) {
 #else
-	if (usb_int_msg(dev, data->intpipe, data->new, data->intpktsize,
-			data->intinterval, false) < 0) {
+	int ret = usb_int_msg(dev, data->intpipe, data->new, data->intpktsize,
+			      data->intinterval, true);
+	if (ret < 0 && ret != -EAGAIN) {
 #endif
 		printf("Failed to get keyboard state from device %04x:%04x\n",
 		       dev->descriptor.idVendor, dev->descriptor.idProduct);
@@ -600,10 +610,20 @@ static int probe_usb_keyboard(struct usb_device *dev)
 {
 	char *stdinname;
 	struct stdio_dev usb_kbd_dev;
+	struct usb_kbd_pdata *data;
 	unsigned int ifnum;
 	unsigned int max_ifnum = min((unsigned int)USB_MAX_ACTIVE_INTERFACES,
 				     (unsigned int)dev->config.no_of_if);
-	int error;
+	int error, i;
+
+	if (usb_kbd_count >= USB_KBD_MAX_DEVS)
+		return -ENOSPC;
+
+	/* A composite USB device may expose multiple boot-keyboard interfaces. */
+	for (i = 0; i < usb_kbd_count; i++) {
+		if (usb_kbd_devs[i] == dev)
+			return -EEXIST;
+	}
 
 	/* Try probing the keyboard */
 	for (ifnum = 0; ifnum < max_ifnum; ifnum++) {
@@ -612,6 +632,10 @@ static int probe_usb_keyboard(struct usb_device *dev)
 	}
 	if (ifnum >= max_ifnum)
 		return -ENOENT;
+
+	usb_kbd_devs[usb_kbd_count++] = dev;
+	if (usb_kbd_count > 1)
+		return 0;
 
 	/* Register the keyboard */
 	debug("USB KBD: register.\n");
@@ -623,29 +647,52 @@ static int probe_usb_keyboard(struct usb_device *dev)
 	usb_kbd_dev.priv = (void *)dev;
 	error = stdio_register(&usb_kbd_dev);
 	if (error)
-		return error;
+		goto err_untrack;
 
 	stdinname = env_get("stdin");
 #if CONFIG_IS_ENABLED(CONSOLE_MUX)
-	if (strstr(stdinname, DEVNAME) != NULL) {
+	if (stdinname && strstr(stdinname, DEVNAME)) {
 		error = iomux_doenv(stdin, stdinname);
 		if (error)
-			return error;
+			goto err_dereg;
 	}
 #else
 	/* Check if this is the standard input device. */
-	if (!strcmp(stdinname, DEVNAME)) {
+	if (stdinname && !strcmp(stdinname, DEVNAME)) {
 		/* Reassign the console */
-		if (overwrite_console())
-			return 1;
+		if (overwrite_console()) {
+			error = 1;
+			goto err_dereg;
+		}
 
 		error = console_assign(stdin, DEVNAME);
 		if (error)
-			return error;
+			goto err_dereg;
 	}
 #endif
 
+	bootstage_mark_name(BOOTSTAGE_ID_USB_KBD, "usb_kbd");
 	return 0;
+
+err_dereg:
+	{
+		struct stdio_dev *sdev = stdio_get_by_name(DEVNAME);
+
+		if (sdev)
+			stdio_deregister_dev(sdev, true);
+	}
+err_untrack:
+	usb_kbd_count--;
+	data = dev->privptr;
+	if (data) {
+#ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
+		destroy_int_queue(dev, data->intq);
+#endif
+		free(data->new);
+		free(data);
+		dev->privptr = NULL;
+	}
+	return error;
 }
 
 static int usb_kbd_probe(struct udevice *dev)
@@ -660,29 +707,48 @@ static int usb_kbd_remove(struct udevice *dev)
 	struct usb_device *udev = dev_get_parent_priv(dev);
 	struct usb_kbd_pdata *data;
 	struct stdio_dev *sdev;
-	int ret;
+	int i, idx = -1, ret = 0;
 
-	sdev = stdio_get_by_name(DEVNAME);
-	if (!sdev) {
-		ret = -ENXIO;
-		goto err;
+	for (i = 0; i < usb_kbd_count; i++) {
+		if (usb_kbd_devs[i] == udev) {
+			idx = i;
+			break;
+		}
 	}
-	data = udev->privptr;
+
+	if (idx >= 0 && usb_kbd_count == 1) {
+		sdev = stdio_get_by_name(DEVNAME);
+		if (!sdev) {
+			ret = -ENXIO;
+			goto err;
+		}
 #if CONFIG_IS_ENABLED(CONSOLE_MUX)
-	if (iomux_replace_device(stdin, DEVNAME, "nulldev")) {
-		ret = -ENOLINK;
-		goto err;
-	}
+		if (iomux_replace_device(stdin, DEVNAME, "nulldev")) {
+			ret = -ENOLINK;
+			goto err;
+		}
 #endif
-	if (stdio_deregister_dev(sdev, true)) {
-		ret = -EPERM;
-		goto err;
+		if (stdio_deregister_dev(sdev, true)) {
+			ret = -EPERM;
+			goto err;
+		}
 	}
+
+	if (idx >= 0) {
+		for (i = idx; i < usb_kbd_count - 1; i++)
+			usb_kbd_devs[i] = usb_kbd_devs[i + 1];
+		usb_kbd_count--;
+	}
+
+	data = udev->privptr;
+	if (data) {
 #ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
-	destroy_int_queue(udev, data->intq);
+		destroy_int_queue(udev, data->intq);
 #endif
-	free(data->new);
-	free(data);
+		free(data->new);
+		free(data);
+		udev->privptr = NULL;
+	}
 
 	return 0;
 err:
@@ -707,7 +773,8 @@ static const struct usb_device_id kbd_id_table[] = {
 	{
 		.match_flags = USB_DEVICE_ID_MATCH_INT_CLASS |
 			USB_DEVICE_ID_MATCH_INT_SUBCLASS |
-			USB_DEVICE_ID_MATCH_INT_PROTOCOL,
+			USB_DEVICE_ID_MATCH_INT_PROTOCOL |
+			USB_DEVICE_ID_MATCH_ACTIVE_INTF,
 		.bInterfaceClass = USB_CLASS_HID,
 		.bInterfaceSubClass = USB_SUB_HID_BOOT,
 		.bInterfaceProtocol = USB_PROT_HID_KEYBOARD,

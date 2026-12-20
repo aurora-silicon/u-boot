@@ -468,41 +468,15 @@ int main(void) {
     subprocess.run([str(binary)], check=True)
 
 
-def test_mtp_os_owned(tmp_path):
-    """Keep the live inventory path without taking over an OS-owned helper."""
-    root = Path(__file__).resolve().parents[3]
-    text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
-    start = text.index('static bool rtkit_helper_os_owned(')
-    code = text[start:text.index('\n}', start) + 2]
-    unit = r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <string.h>
-struct node { const char *compat; bool keep; };
-typedef struct node *ofnode;
-#define apple_rtkit_helper_keeps_running(n) ((n)->keep)
-#define ofnode_device_is_compatible(n, s) (!strcmp((n)->compat, s))
-''' + code + r'''
-int main(void)
-{
-    assert(!rtkit_helper_os_owned(&(struct node){"apple,t8112-mtp", true}));
-    assert(!rtkit_helper_os_owned(&(struct node){"apple,t8122-mtp", true}));
-    assert(rtkit_helper_os_owned(&(struct node){"apple,t6030-mtp", true}));
-    assert(rtkit_helper_os_owned(&(struct node){"unknown", true}));
-    assert(!rtkit_helper_os_owned(&(struct node){"unknown", false}));
-}
-'''
-    c, binary = tmp_path / 'owned.c', tmp_path / 'owned'
-    c.write_text(unit)
-    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
-
-
 def test_mtp_helper_requires_usable_stream(tmp_path):
     root = Path(__file__).resolve().parents[3]
     text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
-    cap = text.index('static bool rtkit_helper_dram_capable(')
+    cap = text.index('enum rtkit_helper_mode {')
+    mode = text[cap:text.index('bool apple_rtkit_helper_retained(', cap)]
     ret_fn = text.index('bool apple_rtkit_helper_retained(')
+    board = (root / 'arch/arm/mach-apple/board.c').read_text()
+    board_start = board.index('static ofnode apple_retained_mtp(void)')
+    select = board[board_start:board.index('\n}', board_start) + 2]
     start = text.index('bool apple_rtkit_helper_allowed(')
     end = text.index('\n}', start) + 2
     unit = r'''
@@ -511,13 +485,15 @@ def test_mtp_helper_requires_usable_stream(tmp_path):
 #include <string.h>
 typedef int ofnode;
 struct ofnode_phandle_args { int node, args_count; unsigned int args[5]; };
-static bool enabled, halted, disabled, owned;
+static bool enabled, halted, disabled, has_sram = true;
 static int streams = 1, cells = 1, sid = 1, second_node = 42, error;
-static bool rtkit_helper_os_owned(ofnode n) { (void)n; return owned; }
 static bool apple_mtp_halted_for_os(void) { return halted; }
-static bool of_machine_is_compatible(const char *c) { (void)c; return false; }
-static bool ofnode_is_enabled(ofnode n) { assert(n == 42); return !disabled; }
+static bool ofnode_is_enabled(ofnode n) { return n && !disabled; }
 static bool ofnode_equal(ofnode a, ofnode b) { return a == b; }
+static int ofnode_stringlist_search(ofnode n, const char *prop, const char *s) {
+    assert(n && !strcmp(prop, "reg-names") && !strcmp(s, "sram"));
+    return has_sram ? 1 : -1;
+}
 static int ofnode_count_phandle_with_args(ofnode node, const char *name,
                                          const char *keys, int count) {
     assert(node && !strcmp(name, "iommus"));
@@ -538,16 +514,104 @@ static int ofnode_parse_phandle_with_args(ofnode n, const char *name,
 static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
     if (!strcmp(compat, "apple,mtp"))
         return node != 0;
-    return (node == 1 && !strcmp(compat, "apple,t6041-rtk-helper-asc4")) ||
-           (node == 3 && !strcmp(compat, "apple,t8140-rtk-helper-asc4")) ||
-           (node == 4 && !strcmp(compat, "apple,t6050-rtk-helper-asc4"));
+    return node && node != 2 && !strcmp(compat, "apple,rtk-helper-asc4");
 }
-''' + text[cap:text.index('\n}', cap) + 2] + '\n' + text[ret_fn:text.index('\n}', ret_fn) + 2] + '\n' + text[start:end] + r'''
+typedef unsigned long fdt_size_t;
+#define SZ_1M (1UL << 20)
+#define FDT_ADDR_T_NONE (~0UL)
+struct udevice { int node; fdt_size_t size; };
+#define dev_ofnode(d) ((d)->node)
+static unsigned long dev_read_addr_size_name(struct udevice *d, const char *name,
+                                             fdt_size_t *size) {
+    assert(!strcmp(name, "sram"));
+    *size = d->size;
+    return d->size ? 0 : FDT_ADDR_T_NONE;
+}
+static int board_mtp = 1;
+static bool keep, missing, explicit_power;
+static bool apple_rtkit_helper_keeps_running(int n) { (void)n; return keep; }
+static ofnode apple_mtp_input(int n) { return missing ? 0 : n + 10; }
+static bool ofnode_read_bool(int n, const char *key) {
+    assert(!strcmp(key, "apple,no-stm"));
+    return n == 13;
+}
+static int ofnode_find_subnode(int n, const char *name) {
+    if (!strcmp(name, "multi-touch"))
+        return 21;
+    assert(!strcmp(name, "stm"));
+    return n == 16 ? 0 : 20;
+}
+static int ofnode_read_u32_default(int n, const char *key, int fallback) {
+    assert(n == 21 && !strcmp(key, "apple,power-method"));
+    return explicit_power ? 2 : fallback;
+}
+#define ofnode_null() 0
+#define ofnode_valid(n) ((n) > 0)
+#define ofnode_for_each_compatible_node(n, c) for (n = board_mtp; n; n = 0)
+''' + mode + text[ret_fn:text.index('\n}', ret_fn) + 2] + select + text[start:end] + r'''
 int main(void) {
+    sid = 0;
     assert(!apple_rtkit_helper_allowed(1));
     assert(!apple_rtkit_helper_allowed(3));
     assert(!apple_rtkit_helper_allowed(4));
     enabled = true;
+    assert(apple_retained_mtp() == 1);
+    assert(apple_rtkit_helper_live(1));
+    struct udevice dev = {1, 0};
+    assert(rtkit_helper_uses_dram(&dev));
+    dev.size = 0xc4000;
+    assert(rtkit_helper_uses_dram(&dev));
+    dev.size = SZ_1M;
+    assert(!rtkit_helper_uses_dram(&dev));
+    dev.node = 3;
+    assert(rtkit_helper_uses_dram(&dev));
+    dev.node = 2;
+    assert(!rtkit_helper_uses_dram(&dev));
+    board_mtp = 3;
+    assert(!apple_retained_mtp());
+    board_mtp = 5;
+    assert(apple_retained_mtp() == 5);
+    disabled = true;
+    assert(!apple_retained_mtp());
+    disabled = false;
+    assert(!apple_rtkit_helper_allowed(6)); /* No STM description */
+    missing = true;
+    assert(!apple_rtkit_helper_allowed(5));
+    missing = false;
+    /* keep-running MTP on stream 0 cannot use the single-stream bypass handoff. */
+    keep = true;
+    assert(!apple_rtkit_helper_allowed(5));
+    /* keep-running MTP with stream 1, linked keyboard, SRAM and MTP_KEYB is allowed
+     * regardless of SoC compatible (covers T8112, T8122, T6030, T6031, T6034...). */
+    sid = 1;
+    assert(apple_rtkit_helper_allowed(5));
+    assert(apple_rtkit_helper_allowed(2));
+    assert(apple_rtkit_helper_live(5));
+    assert(!apple_retained_mtp());
+    /* Non-MTP keep-running helper has no keyboard handoff path. */
+    assert(!apple_rtkit_helper_allowed(0));
+    /* Missing keyboard, SRAM, MTP_KEYB, multi-stream, or 5-cell IOMMU -> refused. */
+    missing = true;
+    assert(!apple_rtkit_helper_allowed(5));
+    missing = false;
+    has_sram = false;
+    assert(!apple_rtkit_helper_allowed(5));
+    has_sram = true;
+    enabled = false;
+    assert(!apple_rtkit_helper_allowed(5));
+    enabled = true;
+    cells = 5;
+    assert(!apple_rtkit_helper_allowed(5));
+    cells = 1;
+    streams = 2;
+    assert(!apple_rtkit_helper_allowed(5));
+    streams = 1;
+    keep = false;
+    assert(!apple_retained_mtp());
+    assert(!apple_rtkit_helper_live(5));
+    explicit_power = true;
+    assert(apple_retained_mtp() == 5);
+    explicit_power = false;
     assert(apple_rtkit_helper_allowed(0));
     for (streams = -1; streams <= 2; streams++)
         assert(apple_rtkit_helper_allowed(2) == (streams == 1));
@@ -568,8 +632,10 @@ int main(void) {
     assert(apple_rtkit_helper_allowed(1));
     assert(apple_rtkit_helper_allowed(3));
     assert(apple_rtkit_helper_allowed(4));
+    assert(apple_rtkit_helper_allowed(5));
     sid = 2;
     assert(!apple_rtkit_helper_allowed(2));
+    assert(!apple_rtkit_helper_allowed(5));
     sid = 1;
     cells = 5;
     assert(apple_rtkit_helper_allowed(2));
@@ -584,79 +650,12 @@ int main(void) {
     disabled = true;
     assert(!apple_rtkit_helper_allowed(2));
     disabled = false;
-    owned = true;
-    assert(!apple_rtkit_helper_allowed(2));
-    assert(!apple_rtkit_helper_allowed(0));
-    owned = false;
     halted = true;
     assert(!apple_rtkit_helper_allowed(2));
     return 0;
 }
 '''
     c, binary = tmp_path / 'helper_allowed.c', tmp_path / 'helper_allowed'
-    c.write_text(unit)
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    str(c), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
-
-
-def test_retained_handoff_follows_the_mtp_node(tmp_path):
-    """Every T6040/T6041 MTP is retained whatever the board; T8132 only on J713."""
-    root = Path(__file__).resolve().parents[3]
-    text = (root / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
-    start = text.index('bool apple_rtkit_helper_retained(')
-    retained = text[start:text.index('\n}', start) + 2]
-    text = (root / 'arch/arm/mach-apple/board.c').read_text()
-    start = text.index('static ofnode apple_retained_mtp(void)')
-    board = text[start:text.index('\n}', start) + 2]
-    unit = r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <string.h>
-typedef int ofnode;
-struct row { const char *machine, *helper; bool enabled, retained; };
-static const struct row rows[] = {
-    { "apple,j713", "apple,t8132-rtk-helper-asc4", true, true },
-    { "apple,j604", "apple,t8132-rtk-helper-asc4", true, false },
-    { "apple,j715", "apple,t8132-rtk-helper-asc4", true, false },
-    { "apple,j614s", "apple,t6041-rtk-helper-asc4", true, true },
-    { "apple,j616s", "apple,t6041-rtk-helper-asc4", true, true },
-    { "apple,j614c", "apple,t6041-rtk-helper-asc4", true, true },
-    { "apple,j616c", "apple,t6041-rtk-helper-asc4", true, true },
-    { "apple,k114s", "apple,t6050-rtk-helper-asc4", true, true },
-    { "apple,j775c", "apple,t6050-rtk-helper-asc4", false, true },
-    /* Desktops: the node is there, disabled. */
-    { "apple,j773s", "apple,t6041-rtk-helper-asc4", false, true },
-    { "apple,j575c", "apple,t6041-rtk-helper-asc4", false, true },
-    { "apple,j700", "apple,t8140-rtk-helper-asc4", true, false },
-    { "apple,j613", "apple,t8122-rtk-helper-asc4", true, false },
-    { "apple,j413", "apple,t8112-rtk-helper-asc4", true, false },
-};
-static const struct row *row;
-static bool of_machine_is_compatible(const char *compat) {
-    return !strcmp(compat, row->machine);
-}
-/* Node 1 is the board's MTP helper. */
-static bool ofnode_device_is_compatible(ofnode node, const char *compat) {
-    return node == 1 && !strcmp(compat, row->helper);
-}
-static bool ofnode_is_enabled(ofnode node) { return node == 1 && row->enabled; }
-static ofnode ofnode_null(void) { return 0; }
-#define ofnode_for_each_compatible_node(node, compat) \
-    for (assert(!strcmp(compat, "apple,mtp")), node = 1; node == 1; node = 0)
-''' + retained + board + r'''
-int main(void) {
-    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        row = &rows[i];
-        assert(apple_rtkit_helper_retained(1) == row->retained);
-        assert(!apple_rtkit_helper_retained(0));
-        /* board_late_init() and ft_board_setup() only see an enabled one. */
-        assert(apple_retained_mtp() == (row->retained && row->enabled));
-    }
-    return 0;
-}
-'''
-    c, binary = tmp_path / 'retained.c', tmp_path / 'retained'
     c.write_text(unit)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     str(c), '-o', str(binary)], check=True)
@@ -795,18 +794,32 @@ struct rtkit_helper_priv {
 static u32 fake_asc[0x20];
 static struct udevice fake_dart;
 static struct apple_rtkit fake_rtk;
-static int boot_rc, ap_rc, retained, released, freed;
+typedef unsigned long fdt_size_t;
+#define FDT_ADDR_T_NONE (~0UL)
+static int boot_rc, ap_rc, bypass_rc, retained, bypass_retained, released, freed;
+static bool j713_mode = true, inv_mode, sram_ok = true;
+static fdt_size_t mock_sram_size = 0x100000;
 static struct rtkit_helper_priv *dev_get_priv(struct udevice *d) { return d->priv; }
 static void *dev_read_addr_ptr(struct udevice *d) { (void)d; return fake_asc; }
+static unsigned long dev_read_addr_size_name(struct udevice *d, const char *name,
+                                             fdt_size_t *size)
+{
+    (void)d;
+    assert(!strcmp(name, "sram"));
+    *size = mock_sram_size;
+    return sram_ok ? 0x37ac00000UL : FDT_ADDR_T_NONE;
+}
 static int mbox_get_by_index(struct udevice *d, int i, struct mbox_chan *c)
 { (void)d; (void)i; c->id = 1; return 0; }
-static bool rtkit_helper_uses_dram(struct udevice *d) { (void)d; return true; }
-static bool rtkit_helper_j713_handoff(struct udevice *d) { (void)d; return true; }
-static bool rtkit_helper_inventory_handoff(struct udevice *d) { (void)d; return false; }
+static bool rtkit_helper_uses_dram(struct udevice *d) { (void)d; return j713_mode; }
+static bool rtkit_helper_j713_handoff(struct udevice *d) { (void)d; return j713_mode; }
+static bool rtkit_helper_inventory_handoff(struct udevice *d) { (void)d; return inv_mode; }
 static void rtkit_helper_read_dma_window(struct udevice *d)
 { ((struct rtkit_helper_priv *)d->priv)->dart = &fake_dart; }
 static int apple_dart_retain_session(struct udevice *d)
 { assert(d == &fake_dart); retained++; return 0; }
+static int apple_dart_retain_bypass(struct udevice *d)
+{ assert(d == &fake_dart); bypass_retained++; return bypass_rc; }
 static void apple_dart_release_bypass(struct udevice *d)
 { if (d == &fake_dart) released++; }
 static u32 readl(void *addr) { return *(volatile u32 *)addr; }
@@ -816,9 +829,9 @@ static struct apple_rtkit *apple_rtkit_init(struct mbox_chan *c, void *ck,
 { (void)c; (void)ck; (void)s; (void)d; return &fake_rtk; }
 static void shmem_setup(void) {}
 static void shmem_destroy(void) {}
-static int apple_rtkit_boot_with_sys_ep_mask(struct apple_rtkit *r, u32 mask)
-{ (void)r; (void)mask; return boot_rc; }
-static int apple_rtkit_boot(struct apple_rtkit *r) { (void)r; return 0; }
+static int apple_rtkit_boot_retained_mtp(struct apple_rtkit *r)
+{ (void)r; return boot_rc; }
+static int apple_rtkit_boot(struct apple_rtkit *r) { (void)r; return boot_rc; }
 static int apple_rtkit_set_ap_power(struct apple_rtkit *r, int p)
 { (void)r; (void)p; return ap_rc; }
 static void apple_rtkit_free(struct apple_rtkit *r) { assert(r == &fake_rtk); freed++; }
@@ -846,6 +859,50 @@ int main(void)
     assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
     assert(retained == 1 && released == 1 && freed == 1 && !priv.rtk);
 
+    /* Live inventory handoff checks DART bypass and SRAM before setting RUN. */
+    j713_mode = false; inv_mode = true;
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    bypass_retained = released = freed = 0;
+    bypass_rc = -EINVAL; sram_ok = true; boot_rc = 0; ap_rc = 0;
+    assert(rtkit_helper_probe(&dev) == -EINVAL);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(bypass_retained == 1 && released == 1 && !freed && !priv.rtk);
+
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    bypass_retained = released = freed = 0;
+    bypass_rc = 0; sram_ok = false;
+    assert(rtkit_helper_probe(&dev) == -EINVAL);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(bypass_retained == 1 && released == 1 && !freed && !priv.rtk);
+
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    bypass_retained = released = freed = 0;
+    bypass_rc = 0; sram_ok = true; mock_sram_size = 0;
+    assert(rtkit_helper_probe(&dev) == -EINVAL);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(bypass_retained == 1 && released == 1 && !freed && !priv.rtk);
+
+    /* Boot failure after pre-check stops ASC and releases DART bypass. */
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    bypass_retained = released = freed = 0;
+    mock_sram_size = 0x100000; boot_rc = -ETIMEDOUT;
+    assert(rtkit_helper_probe(&dev) == -ETIMEDOUT);
+    assert(!(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN));
+    assert(bypass_retained == 1 && released == 1 && freed == 1 && !priv.rtk);
+
+    /* Valid inventory handoff succeeds with RUN set and bypass retained. */
+    memset(&priv, 0, sizeof(priv));
+    memset(fake_asc, 0, sizeof(fake_asc));
+    bypass_retained = released = freed = 0;
+    boot_rc = 0; ap_rc = 0;
+    assert(rtkit_helper_probe(&dev) == 0);
+    assert(fake_asc[REG_CPU_CTRL / 4] & REG_CPU_CTRL_RUN);
+    assert(bypass_retained == 1 && !released && !freed && priv.rtk == &fake_rtk);
+
     return 0;
 }
 '''
@@ -870,7 +927,8 @@ def test_mtp_keyboard_enabled_by_dt(tmp_path):
 #include <string.h>
 
 typedef int ofnode;
-static bool mtp_present, mtp_enabled, mtp_allowed, input_valid;
+static bool mtp_present, mtp_enabled, mtp_allowed, input_valid, live = true;
+static bool apple_rtkit_helper_live(ofnode n) { return n == 1 && live; }
 
 static bool ofnode_valid(ofnode n) { return n > 0; }
 static bool ofnode_is_enabled(ofnode n) { return n == 1 && mtp_enabled; }
@@ -886,6 +944,9 @@ int main(void)
     /* Enabled, allowed helper wired to enabled keyboard transport -> true. */
     mtp_present = true; mtp_enabled = true; mtp_allowed = true; input_valid = true;
     assert(apple_mtp_keyboard_enabled());
+    live = false;
+    assert(!apple_mtp_keyboard_enabled());
+    live = true;
 
     /* Desktop with disabled MTP (e.g. T6050/T6040/T8132 desktop) -> false. */
     mtp_present = true; mtp_enabled = false; mtp_allowed = true; input_valid = true;

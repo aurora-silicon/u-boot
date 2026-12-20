@@ -121,6 +121,7 @@ static int mock_read_u32_ret;
 static u32 mock_read_u32_val;
 static int mock_bind_ret;
 static int bind_calls;
+static struct udevice *reset_parent;
 
 static void reset_mocks(void)
 {
@@ -143,6 +144,7 @@ static void reset_mocks(void)
     mock_read_u32_val = 0x100;
     mock_bind_ret = 0;
     bind_calls = 0;
+    reset_parent = NULL;
     memset(write_log, 0, sizeof(write_log));
     memset(write_mask_log, 0, sizeof(write_mask_log));
     memset(write_val_log, 0, sizeof(write_val_log));
@@ -251,16 +253,27 @@ static int dev_read_u32(struct udevice *dev, const char *prop, u32 *outp)
     return 0;
 }
 
+static inline int device_find_first_child_by_uclass(const struct udevice *parent,
+                                                     int id, struct udevice **out)
+{
+    static struct udevice child;
+
+    assert(id == UCLASS_RESET);
+    *out = parent == reset_parent ? &child : NULL;
+    return *out ? 0 : -ENODEV;
+}
+
 static int device_bind(struct udevice *parent, const struct driver *drv,
                        const char *name, void *plat, struct ofnode node,
                        struct udevice **devp)
 {
-    (void)parent;
     (void)drv;
     (void)name;
     (void)plat;
     (void)node;
     bind_calls++;
+    if (!mock_bind_ret)
+        reset_parent = parent;
     if (devp)
         *devp = NULL;
     return mock_bind_ret;
@@ -469,6 +482,13 @@ int main(void)
     mock_syscon_regmap = &map;
     mock_read_u32_val = 0x108;
     mock_bind_ret = 0;
+    assert(apple_pmgr_probe(&dev) == 0);
+    assert(priv.regmap == &map);
+    assert(priv.offset == 0x108);
+    assert(bind_calls == 1);
+
+    /* Removal frees the parent's private data but keeps its child bound. */
+    memset(&priv, 0, sizeof(priv));
     assert(apple_pmgr_probe(&dev) == 0);
     assert(priv.regmap == &map);
     assert(priv.offset == 0x108);

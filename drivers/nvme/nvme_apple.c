@@ -958,6 +958,11 @@ static int apple_nvme_remove(struct udevice *dev)
 {
 	struct apple_nvme_priv *priv = dev_get_priv(dev);
 	u32 ctrl;
+	int ret;
+
+	/* Retire SQ then CQ before either disabling ANS or handing it on. */
+	if (nvme_retire_io_queues(dev))
+		printf("%s: could not delete the I/O queues\n", dev->name);
 
 	if (priv->hw->post_m4) {
 		/*
@@ -975,12 +980,10 @@ static int apple_nvme_remove(struct udevice *dev)
 		 * not flush here: on the A18 Pro a Flush to one of Apple's small
 		 * system namespaces (2 to 4) is fatal to the firmware.
 		 */
-		if (nvme_retire_io_queues(dev))
-			printf("%s: could not delete the I/O queues\n", dev->name);
 		if (priv->hw->quiesce_on_remove && priv->woken && priv->rtk) {
 			if (!apple_nvme_disable_post_m4(priv)) {
-				int ret = apple_rtkit_shutdown(priv->rtk,
-							       APPLE_RTKIT_PWR_STATE_QUIESCED);
+				ret = apple_rtkit_shutdown(priv->rtk,
+							   APPLE_RTKIT_PWR_STATE_QUIESCED);
 
 				if (ret)
 					printf("%s: ANS RTKit quiesce failed (%d)\n",
@@ -999,9 +1002,19 @@ static int apple_nvme_remove(struct udevice *dev)
 		return 0;
 	}
 
-	nvme_shutdown(dev);
+	/*
+	 * Linux expects a stopped ANS to have completed sleep. Stopping it
+	 * during a context save can leave it unable to restart. An error
+	 * return from remove alone does not stop ExitBootServices, so do
+	 * not let the OS reuse the buffers of a still-running controller.
+	 */
+	ret = nvme_shutdown(dev);
+	if (ret)
+		panic("%s: ANS controller shutdown failed (%d)", dev->name, ret);
 
-	apple_rtkit_shutdown(priv->rtk, APPLE_RTKIT_PWR_STATE_SLEEP);
+	ret = apple_rtkit_shutdown(priv->rtk, APPLE_RTKIT_PWR_STATE_SLEEP);
+	if (ret)
+		panic("%s: ANS sleep not acknowledged (%d)", dev->name, ret);
 
 	ctrl = readl(priv->asc + REG_CPU_CTRL);
 	writel(ctrl & ~REG_CPU_CTRL_RUN, priv->asc + REG_CPU_CTRL);
@@ -1064,3 +1077,25 @@ U_BOOT_DRIVER(apple_nvme) = {
 	.ops = &apple_nvme_ops,
 	.flags = DM_FLAG_OS_PREPARE,
 };
+
+bool apple_nvme_has_post_m4(void)
+{
+	struct uclass *uc;
+	struct udevice *dev;
+
+	if (uclass_get(UCLASS_NVME, &uc))
+		return false;
+
+	uclass_foreach_dev(dev, uc) {
+		const struct apple_nvme_hw *hw;
+
+		if (dev->driver != DM_DRIVER_GET(apple_nvme))
+			continue;
+
+		hw = (const struct apple_nvme_hw *)dev_get_driver_data(dev);
+		if (hw && hw->post_m4)
+			return true;
+	}
+
+	return false;
+}

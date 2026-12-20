@@ -91,9 +91,16 @@ that inventory before receiving RTKit traffic. The legacy inherited marker
 remains for stable kernels that preserve the session without servicing it.
 If optional input initialization or handoff fails, stop the helper
 before freeing its buffers, disable its outgoing DT nodes and continue booting.
-This retained input contract applies only to J713. Its built-in keyboard is
+The retained input contract uses the ASC4 MTP, its DART stream and the
+linked DockChannel keyboard with STM discovery. Stream 1 requires explicit
+power method 2 on the multi-touch interface. Helpers marked
+``apple,rtkit-keep-running`` use their existing inventory contract.
+The no-STM live path stays separate. The built-in keyboard is
 registered as ``mtpkbd`` alongside the other console inputs, including EFI
-ConIn. Keyboard setup uses the announcement parser even though J713 has an STM
+ConIn. The default ``usb start`` preboot command is suppressed only when an
+SPI keyboard is on stdin or the MTP keyboard reached READY on stdin.
+USB fallback still requires host and PHY support for the port.
+Keyboard setup uses the announcement parser even though J713 has an STM
 interface: STM identity discovery remains Linux's responsibility. Before OS
 entry, U-Boot drains reports and replays the saved INIT packets and the original
 keyboard READY in their wire order, using word-wide FIFO writes while leaving
@@ -150,6 +157,12 @@ a window, none of the following happens.
   place. That needs ``CONFIG_GZIP`` or ``CONFIG_ZSTD`` for the image's
   compression; the window implies ``CONFIG_ZSTD``, the method distributions
   use.
+* Some GRUB builds start the arm64 EFI stub without calling
+  ``LoadImage``. The loaded image handle still describes GRUB. In that
+  case U-Boot recognises GRUB by its ``mods`` section and module magic,
+  and serves the aligned loader-code allocation from the window. The
+  stub can then run in place even with ``nokaslr``. Allocations for the
+  initrd and for a UKI wrapper loaded by shim follow their usual paths.
 * The kernel in a UKI. systemd-stub loads it into loader code it allocates
   itself. U-Boot serves loader code from the window when the image asking for
   it is a PE image with a ``.linux`` section.

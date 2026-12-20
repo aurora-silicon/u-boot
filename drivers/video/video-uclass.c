@@ -541,18 +541,25 @@ int video_sync(struct udevice *vid, bool force)
 
 void video_sync_all(void)
 {
+	static bool in_progress;
+	struct uclass *uc;
 	struct udevice *dev;
 	int ret;
 
-	for (uclass_find_first_device(UCLASS_VIDEO, &dev);
-	     dev;
-	     uclass_find_next_device(&dev)) {
-		if (device_active(dev)) {
-			ret = video_sync(dev, true);
-			if (ret)
-				dev_dbg(dev, "Video sync failed\n");
+	if (in_progress || !gd || !gd->uclass_root)
+		return;
+	in_progress = true;
+	uc = uclass_find(UCLASS_VIDEO);
+	if (uc) {
+		uclass_foreach_dev(dev, uc) {
+			if (device_active(dev)) {
+				ret = video_sync(dev, true);
+				if (ret)
+					dev_dbg(dev, "Video sync failed\n");
+			}
 		}
 	}
+	in_progress = false;
 }
 
 bool video_is_active(void)

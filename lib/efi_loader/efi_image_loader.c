@@ -1109,50 +1109,77 @@ static void *efi_alloc_in_ctxr_window(const struct ctxr_exec_window *win,
 	return NULL;
 }
 
-/**
- * efi_uki_linux() - find the kernel in a unified kernel image
- *
- * A UKI is a PE image with a .linux section. The loaded image protocol is what
- * a loader running an image itself, as shim does, points at that image.
- *
- * @handle:	image handle
- * Return:	the Linux header at the start of the .linux section of the image
- *		the handle describes, or NULL if it isn't a UKI
+/* GRUB's in-memory module section starts with GRUB_MODULE_MAGIC ("mimg"). */
+#define GRUB_MODULE_MAGIC	0x676d696d
+
+/*
+ * GRUB may enter the arm64 EFI stub directly. In that case LoadImage
+ * never sees the Image and the loaded image handle still describes GRUB.
+ * Recognise the stub's aligned allocation (libstub/alignedmem.c): a
+ * 64 KiB multiple plus one alignment unit minus one EFI page, below
+ * the arm64 EFI allocation limit. Both 64 KiB and 2 MiB alignments give
+ * the same residue. Do not divert arbitrary loader code, e.g. the
+ * whole UKI that shim allocates before its kernel is loaded.
  */
-static const struct linux_efi_header *efi_uki_linux(efi_handle_t handle)
+static bool efi_grub_kernel_alloc(int type, u64 size, const u64 *memory)
+{
+	return type == EFI_ALLOCATE_MAX_ADDRESS &&
+	       *memory == GENMASK_ULL(47, 0) && size >= SZ_64K &&
+	       (size & (SZ_64K - 1)) == SZ_64K - EFI_PAGE_SIZE;
+}
+
+/**
+ * efi_ctxr_kernel_loader() - identify a loader placing a kernel itself
+ *
+ * @handle:	current image handle
+ * @grub_alloc:	whether the request matches an arm64 EFI stub allocation
+ * @kernel:	set to the UKI kernel header, or NULL for GRUB
+ * Return:	true for a UKI payload or a matching GRUB allocation
+ */
+static bool efi_ctxr_kernel_loader(efi_handle_t handle, bool grub_alloc,
+				    const struct linux_efi_header **kernel)
 {
 	struct efi_loaded_image *info;
 	IMAGE_SECTION_HEADER *sec;
 	struct efi_handler *h;
 	IMAGE_NT_HEADERS32 *nt;
+	bool grub = false;
 	int i, n;
 
+	*kernel = NULL;
 	if (!handle ||
 	    efi_search_protocol(handle, &efi_guid_loaded_image, &h) != EFI_SUCCESS)
-		return NULL;
+		return false;
 	info = h->protocol_interface;
 	if (!info || !info->image_base ||
 	    efi_check_pe(info->image_base, info->image_size,
 			 (void **)&nt) != EFI_SUCCESS)
-		return NULL;
+		return false;
 
 	n = nt->FileHeader.NumberOfSections;
 	sec = (void *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader;
 	if ((void *)(sec + n) > info->image_base + info->image_size)
-		return NULL;
+		return false;
 
 	for (i = 0; i < n; i++) {
+		u32 off = sec[i].VirtualAddress;
+
+		if (grub_alloc && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_ARM64 &&
+		    !memcmp(sec[i].Name, "mods", sizeof("mods")) &&
+		    section_size(&sec[i]) >= sizeof(u32) && off <= info->image_size &&
+		    info->image_size - off >= sizeof(u32) &&
+		    get_unaligned_le32(info->image_base + off) == GRUB_MODULE_MAGIC)
+			grub = true;
 		if (memcmp(sec[i].Name, ".linux", sizeof(".linux")))
 			continue;
-		if (section_size(&sec[i]) < sizeof(struct linux_efi_header) ||
-		    sec[i].VirtualAddress > info->image_size ||
-		    info->image_size - sec[i].VirtualAddress <
-		    sizeof(struct linux_efi_header))
-			return NULL;
-		return info->image_base + sec[i].VirtualAddress;
+		if (section_size(&sec[i]) < sizeof(**kernel) ||
+		    off > info->image_size || info->image_size - off < sizeof(**kernel))
+			return false;
+		*kernel = info->image_base + off;
+		return true;
 	}
 
-	return NULL;
+	return grub;
 }
 
 /**
@@ -1161,8 +1188,7 @@ static const struct linux_efi_header *efi_uki_linux(efi_handle_t handle)
  * systemd-stub loads the kernel in a UKI into loader code it allocates, and
  * starts it without LoadImage, so efi_load_pe() never sees it. Without an RNG,
  * the EFI stub then runs the kernel where it is. Serve such an allocation from
- * the window if the image asking for it is a UKI, and warn if it doesn't fit
- * or the UKI's kernel is a zboot image.
+ * the window for UKIs and for arm64 kernels started directly by GRUB.
  *
  * @caller:		image that asked for the memory
  * @type:		type of allocation to be performed
@@ -1188,11 +1214,11 @@ efi_status_t efi_alloc_kernel_in_ctxr_window(efi_handle_t caller, int type,
 	    !ctxr_exec_window_get(&win))
 		return EFI_NOT_FOUND;
 
-	hdr = efi_uki_linux(caller);
-	if (!hdr)
+	if (!efi_ctxr_kernel_loader(caller, efi_grub_kernel_alloc(type, size, memory),
+				    &hdr))
 		return EFI_NOT_FOUND;
 	/* Its decompressor allocates the kernel itself, wherever it likes */
-	if (efi_linux_is_zboot(hdr)) {
+	if (hdr && efi_linux_is_zboot(hdr)) {
 		ctxr_exec_warn_outside(&win, "a UKI's zboot kernel places itself, boot a plain Image");
 		return EFI_NOT_FOUND;
 	}
@@ -1201,7 +1227,7 @@ efi_status_t efi_alloc_kernel_in_ctxr_window(efi_handle_t caller, int type,
 	    *memory >= win.base + win.size - 1)
 		mem = efi_alloc_in_ctxr_window(&win, size, memory_type);
 	if (!mem) {
-		ctxr_exec_warn_outside(&win, "no free 2 MiB aligned range fits the kernel a UKI loads");
+		ctxr_exec_warn_outside(&win, "no free 2 MiB aligned range fits the kernel");
 		return EFI_NOT_FOUND;
 	}
 

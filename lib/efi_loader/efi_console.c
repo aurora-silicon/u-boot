@@ -90,6 +90,30 @@ static struct simple_text_output_mode efi_con_mode = {
 };
 
 /**
+ * term_get_char_timeout() - read a character from the console with a timeout
+ *
+ * @c:		pointer to the buffer to receive the character
+ * @timeout_us:	maximum time to wait in microseconds
+ * Return:	0 on success, 1 otherwise
+ */
+static int term_get_char_timeout(s32 *c, ulong timeout_us)
+{
+	ulong start = timer_get_us();
+	int ch;
+
+	while (!tstc()) {
+		if (timer_get_us() - start >= timeout_us)
+			return 1;
+	}
+
+	ch = getchar();
+	if (ch < 0)
+		return 1;
+	*c = ch;
+	return 0;
+}
+
+/**
  * term_get_char() - read a character from the console
  *
  * Wait for up to 100 ms to read a character from the console.
@@ -99,17 +123,7 @@ static struct simple_text_output_mode efi_con_mode = {
  */
 static int term_get_char(s32 *c)
 {
-	u64 timeout;
-
-	/* Wait up to 100 ms for a character */
-	timeout = timer_get_us() + 100000;
-
-	while (!tstc())
-		if (timer_get_us() > timeout)
-			return 1;
-
-	*c = getchar();
-	return 0;
+	return term_get_char_timeout(c, 100000);
 }
 
 /**
@@ -720,33 +734,40 @@ static void set_shift_mask(int mod, struct efi_key_state *key_state)
  * This gets called when we have already parsed CSI.
  *
  * @key_state:  receives the state of the shift, alt, control, and logo keys
- * Return:	the unmodified code
+ * Return:	the unmodified code, or negative error code on timeout/malformed input
  */
 static int analyze_modifiers(struct efi_key_state *key_state)
 {
-	int c, mod = 0, ret = 0;
+	s32 c;
+	int i, mod = 0, ret = 0;
 
-	c = getchar();
+	if (term_get_char(&c))
+		return -ETIMEDOUT;
 
 	if (c != ';') {
 		ret = c;
 		if (c == '~')
 			goto out;
-		c = getchar();
+		if (term_get_char(&c))
+			return -ETIMEDOUT;
 	}
-	for (;;) {
+	for (i = 0; i < 16; i++) {
 		switch (c) {
 		case '0'...'9':
-			mod *= 10;
-			mod += c - '0';
+			if (mod <= 99) {
+				mod *= 10;
+				mod += c - '0';
+			}
 		/* fall through */
 		case ';':
-			c = getchar();
+			if (term_get_char(&c))
+				return -ETIMEDOUT;
 			break;
 		default:
 			goto out;
 		}
 	}
+	return -EINVAL;
 out:
 	set_shift_mask(mod, key_state);
 	if (!ret)
@@ -786,8 +807,7 @@ static efi_status_t efi_cin_read_key(struct efi_key_data *key)
 		 * escape key being hit. 10 ms is long enough to work fine at
 		 * 1200 baud and above.
 		 */
-		udelay(10000);
-		if (!tstc()) {
+		if (term_get_char_timeout(&ch, 10000)) {
 			pressed_key.scan_code = 23;
 			break;
 		}
@@ -795,25 +815,39 @@ static efi_status_t efi_cin_read_key(struct efi_key_data *key)
 		 * Xterm Control Sequences
 		 * https://www.xfree86.org/4.8.0/ctlseqs.html
 		 */
-		ch = getchar();
 		switch (ch) {
 		case cESC: /* ESC */
 			pressed_key.scan_code = 23;
 			break;
-		case 'O': /* F1 - F4, End */
-			ch = getchar();
-			/* consider modifiers */
-			if (ch == 'F') { /* End */
+		case 'O': /* F1 - F4, End, Home, application cursor keys */
+			if (term_get_char(&ch))
+				return EFI_NOT_READY;
+			switch (ch) {
+			case 'A'...'D': /* up, down, right, left */
+				pressed_key.scan_code = ch - 'A' + 1;
+				break;
+			case 'F': /* End */
 				pressed_key.scan_code = 6;
 				break;
-			} else if (ch < 'P') {
-				set_shift_mask(ch - '0', &key->key_state);
-				ch = getchar();
+			case 'H': /* Home */
+				pressed_key.scan_code = 5;
+				break;
+			default:
+				/* consider modifiers */
+				if (ch < 'P') {
+					set_shift_mask(ch - '0', &key->key_state);
+					if (term_get_char(&ch))
+						return EFI_NOT_READY;
+				}
+				if (ch < 'P' || ch > 'S')
+					return EFI_NOT_READY;
+				pressed_key.scan_code = ch - 'P' + 11;
+				break;
 			}
-			pressed_key.scan_code = ch - 'P' + 11;
 			break;
 		case '[':
-			ch = getchar();
+			if (term_get_char(&ch))
+				return EFI_NOT_READY;
 			switch (ch) {
 			case 'A'...'D': /* up, down right, left */
 				pressed_key.scan_code = ch - 'A' + 1;
@@ -826,6 +860,8 @@ static efi_status_t efi_cin_read_key(struct efi_key_data *key)
 				break;
 			case '1':
 				ch = analyze_modifiers(&key->key_state);
+				if (ch < 0)
+					return EFI_NOT_READY;
 				switch (ch) {
 				case '1'...'5': /* F1 - F5 */
 					pressed_key.scan_code = ch - '1' + 11;
@@ -849,6 +885,8 @@ static efi_status_t efi_cin_read_key(struct efi_key_data *key)
 				break;
 			case '2':
 				ch = analyze_modifiers(&key->key_state);
+				if (ch < 0)
+					return EFI_NOT_READY;
 				switch (ch) {
 				case '0'...'1': /* F9 - F10 */
 					pressed_key.scan_code = ch - '0' + 19;
@@ -862,16 +900,19 @@ static efi_status_t efi_cin_read_key(struct efi_key_data *key)
 				}
 				break;
 			case '3': /* DEL */
+				if (analyze_modifiers(&key->key_state) < 0)
+					return EFI_NOT_READY;
 				pressed_key.scan_code = 8;
-				analyze_modifiers(&key->key_state);
 				break;
 			case '5': /* PG UP */
+				if (analyze_modifiers(&key->key_state) < 0)
+					return EFI_NOT_READY;
 				pressed_key.scan_code = 9;
-				analyze_modifiers(&key->key_state);
 				break;
 			case '6': /* PG DOWN */
+				if (analyze_modifiers(&key->key_state) < 0)
+					return EFI_NOT_READY;
 				pressed_key.scan_code = 10;
-				analyze_modifiers(&key->key_state);
 				break;
 			} /* [ */
 			break;

@@ -104,16 +104,16 @@ static void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring)
  */
 static void xhci_scratchpad_free(struct xhci_ctrl *ctrl)
 {
-	struct xhci_hccr *hccr = ctrl->hccr;
-	int num_sp;
+	size_t num_sp;
 
 	if (!ctrl->scratchpad)
 		return;
 
-	num_sp = HCS_MAX_SCRATCHPAD(xhci_readl(&hccr->cr_hcsparams2));
-	xhci_dma_unmap(ctrl, ctrl->scratchpad->sp_array[0],
+	/* The controller may already be held in reset during cleanup. */
+	num_sp = ctrl->scratchpad->num_sp;
+	xhci_dma_unmap(ctrl, le64_to_cpu(ctrl->scratchpad->sp_array[0]),
 		       num_sp * ctrl->page_size);
-	xhci_dma_unmap(ctrl, ctrl->dcbaa->dev_context_ptrs[0],
+	xhci_dma_unmap(ctrl, le64_to_cpu(ctrl->dcbaa->dev_context_ptrs[0]),
 		       num_sp * sizeof(u64));
 	ctrl->dcbaa->dev_context_ptrs[0] = 0;
 
@@ -394,17 +394,19 @@ static int xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	struct xhci_scratchpad *scratchpad;
 	uint64_t val_64;
 	int num_sp;
-	uint32_t page_size;
+	u32 page_size, params;
 	void *buf;
 	int i;
 
-	num_sp = HCS_MAX_SCRATCHPAD(xhci_readl(&hccr->cr_hcsparams2));
+	params = xhci_readl(&hccr->cr_hcsparams2);
+	num_sp = HCS_MAX_SCRATCHPAD(params);
 	if (!num_sp)
 		return 0;
 
 	scratchpad = malloc(sizeof(*scratchpad));
 	if (!scratchpad)
 		goto fail_sp;
+	scratchpad->num_sp = num_sp;
 	ctrl->scratchpad = scratchpad;
 
 	scratchpad->sp_array = xhci_malloc(num_sp * sizeof(u64));

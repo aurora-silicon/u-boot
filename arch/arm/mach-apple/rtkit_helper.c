@@ -91,31 +91,72 @@ static bool rtkit_helper_inventory_handoff(struct udevice *dev)
 	return apple_rtkit_helper_keeps_running(dev_ofnode(dev));
 }
 
-static bool rtkit_helper_dram_capable(ofnode node)
+enum rtkit_helper_mode {
+	RTKIT_LEGACY,
+	RTKIT_LIVE,
+	RTKIT_RETAINED,
+};
+
+/*
+ * SID zero cannot be described by the legacy inherited-stream property
+ * (zero means absent). Require an ASC4 MTP with its own enabled DART
+ * stream and a linked keyboard. Older DTs can also describe the same
+ * retained firmware on SID 1. The DockChannel HID binding describes
+ * its explicit power sequencing protocol on the multi-touch interface.
+ */
+static enum rtkit_helper_mode rtkit_helper_mode(ofnode node)
 {
-	return ofnode_device_is_compatible(node, "apple,t8140-rtk-helper-asc4") ||
-	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
-	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
+	struct ofnode_phandle_args args;
+	ofnode input, touch;
+
+	if (!ofnode_device_is_compatible(node, "apple,mtp") ||
+	    !ofnode_device_is_compatible(node, "apple,rtk-helper-asc4") ||
+	    apple_rtkit_helper_keeps_running(node) ||
+	    ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
+	    args.args_count != 1 || args.args[0] > 1 || !ofnode_is_enabled(args.node))
+		return RTKIT_LEGACY;
+
+	input = apple_mtp_input(node);
+	if (!ofnode_valid(input))
+		return RTKIT_LEGACY;
+	if (args.args[0] == 1) {
+		touch = ofnode_find_subnode(input, "multi-touch");
+		if (!ofnode_valid(touch) ||
+		    ofnode_read_u32_default(touch, "apple,power-method", 1) != 2)
+			return RTKIT_LEGACY;
+	}
+	if (ofnode_read_bool(input, "apple,no-stm"))
+		return RTKIT_LIVE;
+	if (ofnode_valid(ofnode_find_subnode(input, "stm")))
+		return RTKIT_RETAINED;
+
+	return RTKIT_LEGACY;
+}
+
+/* Never auto-start a legacy helper that would be stopped at OS entry. */
+bool apple_rtkit_helper_live(ofnode node)
+{
+	return apple_rtkit_helper_keeps_running(node) ||
+	       rtkit_helper_mode(node) != RTKIT_LEGACY;
 }
 
 static bool rtkit_helper_uses_dram(struct udevice *dev)
 {
-	return IS_ENABLED(CONFIG_APPLE_MTP_KEYB) &&
-	       rtkit_helper_dram_capable(dev_ofnode(dev));
+	enum rtkit_helper_mode mode = rtkit_helper_mode(dev_ofnode(dev));
+	fdt_size_t size;
+
+	if (mode != RTKIT_RETAINED)
+		return mode == RTKIT_LIVE;
+
+	/* A full SRAM bank can hold any 20-bit OSLog request. */
+	return dev_read_addr_size_name(dev, "sram", &size) == FDT_ADDR_T_NONE ||
+	       size < SZ_1M;
 }
 
-/*
- * The retained form: Linux consumes the initialized session without owning
- * its RTKit epoch. Every T6040/T6041 MTP gets it (both are apple,t6041-mtp,
- * and Linux keys its adoption on that compatible, not on the board); the
- * T8132 MTP only on the J713.
- */
+/* STM discovery must be replayed intact. The no-STM path stays live. */
 bool apple_rtkit_helper_retained(ofnode node)
 {
-	return (of_machine_is_compatible("apple,j713") &&
-		ofnode_device_is_compatible(node, "apple,t8132-rtk-helper-asc4")) ||
-	       ofnode_device_is_compatible(node, "apple,t6041-rtk-helper-asc4") ||
-	       ofnode_device_is_compatible(node, "apple,t6050-rtk-helper-asc4");
+	return rtkit_helper_mode(node) == RTKIT_RETAINED;
 }
 
 static bool rtkit_helper_j713_handoff(struct udevice *dev)
@@ -206,7 +247,7 @@ static int shmem_setup(void *cookie, struct apple_rtkit_buffer *buf) {
 			return 0;
 		}
 
-		/* DRAM OSLog is only for the unsafe, opt-in T8140 MTP path. */
+		/* Reserve host buffers for adoption by the OS. */
 		buf->buffer = rtkit_helper_alloc(priv, buf->size);
 		if (!buf->buffer)
 			return -ENOMEM;
@@ -288,46 +329,41 @@ static bool apple_mtp_halted_for_os(void)
 }
 
 /*
- * Driver model enables the IOMMU before calling a driver's probe. Refuse
- * both bindings before either device can reprogram an OS-owned DART.
- * The original live-inventory helpers can pass their first session and
- * all its buffers to the OS without restarting the firmware.
+ * Driver model enables the IOMMU before calling a driver's probe. Check every
+ * live-handoff prerequisite before binding either the helper or keyboard so
+ * unsupported or OS-owned DARTs are left untouched.
  */
-static bool rtkit_helper_os_owned(ofnode node)
-{
-	return apple_rtkit_helper_keeps_running(node) &&
-	       !ofnode_device_is_compatible(node, "apple,t8112-mtp") &&
-	       !ofnode_device_is_compatible(node, "apple,t8122-mtp");
-}
-
-/* Both the helper and the keyboard check this before binding. */
 bool apple_rtkit_helper_allowed(ofnode node)
 {
-	bool dram = rtkit_helper_dram_capable(node);
-	bool retained = apple_rtkit_helper_retained(node);
+	enum rtkit_helper_mode mode;
 	struct ofnode_phandle_args args, next;
 	int count, i;
 
-	if ((dram && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB)) || rtkit_helper_os_owned(node))
-		return false;
 	if (!ofnode_device_is_compatible(node, "apple,mtp"))
-		return true;
+		return !apple_rtkit_helper_keeps_running(node);
 
 	/* Starting a second epoch can lose Linux input until the next boot. */
 	if (apple_mtp_halted_for_os())
 		return false;
 	count = ofnode_count_phandle_with_args(node, "iommus", "#iommu-cells", 0);
-	if (count < 1 || (count > 1 && !(retained && dram)))
+	if (count < 1)
 		return false;
 	if (ofnode_parse_phandle_with_args(node, "iommus", "#iommu-cells", 0, 0, &args) ||
 	    (args.args_count != 1 && args.args_count != 5) ||
 	    !ofnode_is_enabled(args.node))
 		return false;
 
+	mode = rtkit_helper_mode(node);
+	if (apple_rtkit_helper_live(node) && !IS_ENABLED(CONFIG_APPLE_MTP_KEYB))
+		return false;
+	if (apple_rtkit_helper_keeps_running(node) &&
+	    (args.args_count != 1 || !ofnode_valid(apple_mtp_input(node)) ||
+	     ofnode_stringlist_search(node, "reg-names", "sram") < 0))
+		return false;
 	if (count > 1) {
-		if (args.args_count != 1)
+		if (mode != RTKIT_RETAINED || args.args[0])
 			return false;
-		/* Every stream must share one enabled DART left in bypass. */
+		/* Every stream must share the same retained DART. */
 		for (i = 1; i < count; i++) {
 			if (ofnode_parse_phandle_with_args(node, "iommus",
 							   "#iommu-cells", 0, i,
@@ -340,10 +376,11 @@ bool apple_rtkit_helper_allowed(ofnode node)
 	}
 	/*
 	 * A single specifier need not mean stream 1. The generic live
-	 * handoff uses zero to mean no inherited stream. Only helpers
-	 * with a separate DRAM handoff can start on stream 0.
+	 * handoff uses zero to mean no inherited stream. Helpers with a
+	 * separate DRAM or retained handoff (such as J713 on SID 0) can
+	 * start on stream 0.
 	 */
-	return args.args[0] == 1 || (!args.args[0] && dram);
+	return args.args[0] == 1 || mode != RTKIT_LEGACY;
 }
 
 static int rtkit_helper_bind(struct udevice *dev)
@@ -376,6 +413,19 @@ static int rtkit_helper_probe(struct udevice *dev)
 			printf("MTP: DART retention unavailable (%d)\n", ret);
 			return ret;
 		}
+	} else if (rtkit_helper_inventory_handoff(dev)) {
+		fdt_size_t sram_size;
+
+		ret = priv->dart ? apple_dart_retain_bypass(priv->dart) : -ENODEV;
+		if (!ret &&
+		    (dev_read_addr_size_name(dev, "sram", &sram_size) == FDT_ADDR_T_NONE ||
+		     !sram_size))
+			ret = -EINVAL;
+		if (ret) {
+			apple_dart_release_bypass(priv->dart);
+			printf("MTP: live bypass handoff unavailable (%d)\n", ret);
+			return ret;
+		}
 	}
 
 	ctrl = readl(priv->asc + REG_CPU_CTRL);
@@ -389,8 +439,7 @@ static int rtkit_helper_probe(struct udevice *dev)
 
 	/* Stable kernels do not service logging after the OS boundary. */
 	ret = rtkit_helper_j713_handoff(dev) ?
-		apple_rtkit_boot_with_sys_ep_mask(priv->rtk,
-					       ~(u32)(BIT(2) | BIT(3) | BIT(10))) :
+		apple_rtkit_boot_retained_mtp(priv->rtk) :
 		apple_rtkit_boot(priv->rtk);
 	if (ret < 0) {
 		printf("%s: Helper apple_rtkit_boot returned: %d\n", __func__, ret);

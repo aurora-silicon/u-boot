@@ -1624,6 +1624,14 @@ static const char * const apple_efi_env[][2] = {
 	  "echo AURORA_UBOOT_BOOT: fallback; run aurora_fallback; "
 	  "echo AURORA_UBOOT_BOOT_FAIL: nothing on this installation's ESP (${fw_dev_part}) started; "
 	  "other installations are not tried; run aurora_rescue" },
+	/*
+	 * The same under UEFI Secure Boot, without aurora_fallback: bootefi
+	 * checks the loader's signature (LoadImage), booti would check nothing.
+	 */
+	{ "aurora_boot_verified",
+	  "run aurora_efi; "
+	  "echo AURORA_UBOOT_BOOT_FAIL: nothing on this installation's ESP (${fw_dev_part}) started; "
+	  "other installations are not tried; run aurora_rescue" },
 	{ "aurora_efi",
 	  "if test -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI && "
@@ -1678,12 +1686,16 @@ static void apple_efi_late_init(void)
 	}
 
 	/*
-	 * Under UEFI Secure Boot the configured bootcmd stays: aurora_boot
-	 * falls back to booti, which no signature check covers.
+	 * Boot this installation's ESP only. The default bootcmd, a generic
+	 * "bootflow scan -b", starts the EFI boot manager's entries and then the
+	 * first EFI loader on the disk, which can be another installation's:
+	 * with Fedora and Debian side by side on a J616s, Debian's startup disk
+	 * came up in Fedora. Under UEFI Secure Boot aurora_boot_verified leaves
+	 * out the booti fallback, which no signature check covers.
 	 */
-	if (!IS_ENABLED(CONFIG_EFI_SECURE_BOOT) &&
-	    !strcmp(env_get("bootcmd") ?: "", CONFIG_BOOTCOMMAND))
-		env_set("bootcmd", "run aurora_boot");
+	if (!strcmp(env_get("bootcmd") ?: "", CONFIG_BOOTCOMMAND))
+		env_set("bootcmd", IS_ENABLED(CONFIG_EFI_SECURE_BOOT) ?
+			"run aurora_boot_verified" : "run aurora_boot");
 	if (!strcmp(env_get("boot_targets") ?: "", "nvme usb"))
 		env_set("boot_targets", "nvme");
 

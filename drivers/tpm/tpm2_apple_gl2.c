@@ -3,7 +3,7 @@
  * Apple Silicon Aura GL2 fTPM pre-OS driver for U-Boot (UCLASS_TPM v2).
  *
  * Bridges U-Boot's TPM 2.0 stack and EFI_TCG2_PROTOCOL directly to Aura's
- * resident GL2 fTPM carveout ("aurora,gl2-ftpm-v1") during pre-OS boot
+ * resident GL2 fTPM carveout ("aurora,gl2-ftpm-v2") during pre-OS boot
  * (before the OS activates SPRR/GXF) so U-Boot, Limine, UKI, command line,
  * and initrd measurements extend the exact same PCRs and TCG 2.0 event log
  * seeded by Aura Stage 2.
@@ -16,25 +16,28 @@
 #include <asm/io.h>
 #include <linux/unaligned/be_byteshift.h>
 
-#define GL2_FTPM_RO_OFF		0x20000UL
-#define GL2_FTPM_MBOX_OFF	0x30000UL
-#define GL2_FTPM_CORE_SIZE	0xb4000UL /* 720 KiB core (PPL metadata is in reg[1]) */
-#define GL2_FTPM_PREOS_OFF	0x0600UL
+#define GL2_FTPM_CODE_SIZE	0x20000UL
+#define GL2_FTPM_RO_OFF		0x40000UL
+#define GL2_FTPM_MBOX_OFF	0x50000UL
+#define GL2_FTPM_TOTAL_SIZE	0x74000UL /* 464 KiB v2 contiguous carveout */
 
 #define GL2_FTPM_RO_MAGIC	0x474c3252U /* "GL2R" */
 #define GL2_FTPM_PING_MAGIC	0x474c3254U /* "GL2T" */
-#define GL2_FTPM_MIN_ABI_VER	3U
+#define GL2_FTPM_ATTEST_MAGIC	0x474c3241U /* "GL2A" */
+#define GL2_FTPM_ABI_VERSION	1U
 #define GL2_FTPM_MAX_TPM_BUF	4096U
-#define GL2_FTPM_TCG_LOG_CAP	16384U
+#define GL2_FTPM_TCG_LOG_MIN	65U
+#define GL2_FTPM_TCG_LOG_CAP	6144U
 
 #define GL2_FTPM_OP_PING	0ULL
 #define GL2_FTPM_OP_SUBMIT_TPM2	1ULL
 
-/* Offset of magic, version, tcg_log_len and tcg_log[] inside struct gl2_ftpm_ro_view */
+/* Offsets inside struct gl2_ftpm_ro_view (ABI v2 carveout) */
 #define GL2_RO_OFF_MAGIC	0x0000UL
 #define GL2_RO_OFF_VERSION	0x0004UL
-#define GL2_RO_OFF_TCG_LOG_LEN	0x001cUL
-#define GL2_RO_OFF_TCG_LOG	0x23b8UL
+#define GL2_RO_OFF_ATTEST_MAGIC	0x2348UL
+#define GL2_RO_OFF_TCG_LOG_LEN	0x2350UL
+#define GL2_RO_OFF_TCG_LOG	0x2354UL
 
 struct gl2_ftpm_mbox {
 	u32 req_seq;
@@ -56,14 +59,13 @@ static inline s64 apple_gl2_preos_call(gl2_preos_fn fn, u64 op, u64 arg0,
 	register u64 r3 asm("x3") = arg2;
 	register gl2_preos_fn target asm("x9") = fn;
 
-	asm volatile(
-		"str x18, [sp, #-16]!\n"
-		"blr %[fn]\n"
-		"ldr x18, [sp], #16\n"
-		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), [fn] "+r"(target)
-		:
-		: "x4", "x5", "x6", "x7", "x8", "x10", "x11", "x12", "x13",
-		  "x14", "x15", "x16", "x17", "x30", "memory", "cc");
+	asm volatile("str x18, [sp, #-16]!\n"
+		     "blr %[fn]\n"
+		     "ldr x18, [sp], #16\n"
+		     : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), [fn] "+r"(target)
+		     :
+		     : "x4", "x5", "x6", "x7", "x8", "x10", "x11", "x12", "x13",
+		       "x14", "x15", "x16", "x17", "x30", "memory", "cc");
 	return (s64)r0;
 }
 
@@ -135,21 +137,27 @@ static int apple_gl2_tpm_xfer(struct udevice *dev, const u8 *sendbuf,
 int tcg2_platform_get_log(struct udevice *dev, void **addr, u32 *size)
 {
 	struct apple_gl2_tpm_priv *priv;
-	u32 log_len;
+	u32 attest_magic, log_len;
 
-	if (!dev || !device_is_compatible(dev, "aurora,gl2-ftpm-v1"))
+	if (!dev || !device_is_compatible(dev, "aurora,gl2-ftpm-v2"))
 		return -ENODEV;
 
 	priv = dev_get_priv(dev);
 	if (!priv || !priv->base)
 		return -ENODEV;
 
-	log_len = readl((void *)(priv->base + GL2_FTPM_RO_OFF + GL2_RO_OFF_TCG_LOG_LEN));
-	if (!log_len || log_len > GL2_FTPM_TCG_LOG_CAP)
+	attest_magic = readl((void *)(priv->base + GL2_FTPM_RO_OFF +
+				      GL2_RO_OFF_ATTEST_MAGIC));
+	if (attest_magic != GL2_FTPM_ATTEST_MAGIC)
+		return -ENOENT;
+
+	log_len = readl((void *)(priv->base + GL2_FTPM_RO_OFF +
+				 GL2_RO_OFF_TCG_LOG_LEN));
+	if (log_len < GL2_FTPM_TCG_LOG_MIN || log_len > GL2_FTPM_TCG_LOG_CAP)
 		return -ENOENT;
 
 	*addr = (void *)(priv->base + GL2_FTPM_RO_OFF + GL2_RO_OFF_TCG_LOG);
-	*size = GL2_FTPM_TCG_LOG_CAP;
+	*size = log_len;
 	return 0;
 }
 
@@ -159,22 +167,26 @@ static int apple_gl2_tpm_probe(struct udevice *dev)
 	struct apple_gl2_tpm_priv *priv = dev_get_priv(dev);
 	fdt_addr_t base;
 	fdt_size_t size = 0;
-	u32 magic, version;
+	u32 magic, version, preos_off = 0;
 	s64 ping;
 
 	base = dev_read_addr_size(dev, &size);
-	if (base == FDT_ADDR_T_NONE || size < GL2_FTPM_CORE_SIZE)
+	if (base == FDT_ADDR_T_NONE || size < GL2_FTPM_TOTAL_SIZE)
+		return -ENODEV;
+
+	if (dev_read_u32(dev, "aurora,gl2-ftpm-preos-entry", &preos_off) ||
+	    !preos_off || (preos_off & 3U) || preos_off >= GL2_FTPM_CODE_SIZE)
 		return -ENODEV;
 
 	magic = readl((void *)((uintptr_t)base + GL2_FTPM_RO_OFF + GL2_RO_OFF_MAGIC));
 	version = readl((void *)((uintptr_t)base + GL2_FTPM_RO_OFF + GL2_RO_OFF_VERSION));
-	if (magic != GL2_FTPM_RO_MAGIC || version < GL2_FTPM_MIN_ABI_VER)
+	if (magic != GL2_FTPM_RO_MAGIC || version < GL2_FTPM_ABI_VERSION)
 		return -ENODEV;
 
 	priv->base = (uintptr_t)base;
 	priv->size = (size_t)size;
 	priv->mbox = (struct gl2_ftpm_mbox *)(priv->base + GL2_FTPM_MBOX_OFF);
-	priv->call_fn = (gl2_preos_fn)(priv->base + GL2_FTPM_PREOS_OFF);
+	priv->call_fn = (gl2_preos_fn)(priv->base + preos_off);
 
 	ping = apple_gl2_preos_call(priv->call_fn, GL2_FTPM_OP_PING, 0, 0, 0);
 	if (ping != GL2_FTPM_PING_MAGIC) {
@@ -196,7 +208,7 @@ static const struct tpm_ops apple_gl2_tpm_ops = {
 };
 
 static const struct udevice_id apple_gl2_tpm_ids[] = {
-	{ .compatible = "aurora,gl2-ftpm-v1" },
+	{ .compatible = "aurora,gl2-ftpm-v2" },
 	{ }
 };
 

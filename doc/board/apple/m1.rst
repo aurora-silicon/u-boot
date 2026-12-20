@@ -27,6 +27,25 @@ On these SoCs the following hardware is supported:
 Device trees are provided in dts/upstream/src/arm64/apple/ and available
 for all M1 and M2 (t8103, t8112, t600x and t602x) devices.
 
+Boot command
+------------
+
+Every Mac boots only its own installation. Several installations can share
+one disk, each with its own ESP, so the boot command never runs a generic
+``bootflow scan``, which starts the first boot loader on the disk. Instead
+``bootcmd`` runs ``aurora_boot`` (``aurora_boot_verified`` under UEFI Secure
+Boot), which starts ``EFI/BOOT/BOOTAA64.EFI`` from the ESP the boot loader
+names in ``/chosen/aurora,efi-system-partition`` (``fw_dev_part``) and, without
+Secure Boot, the ``/chosen`` fallback kernel from the same ESP. When nothing
+starts it prints ``AURORA_UBOOT_BOOT_FAIL`` and the rescue message and stops
+(Secure Boot builds without a prompt reset). A USB disk boots only on
+request: ``run aurora_usb`` at the prompt.
+
+The boot policy variables are always the built-in ones. A saved
+``uboot.env`` whose ``bootcmd`` scans the disk (``bootflow scan``,
+``distro_bootcmd``) gets the built-in boot command; any other saved
+``bootcmd`` is kept.
+
 Initial M5 J813 native boot
 --------------------------
 
@@ -66,9 +85,9 @@ branch at https://github.com/aurora-silicon/m1n1/tree/m4/pr1-basic-bringup.
 The firmware resource handoff supports the basic framebuffer boot and
 later native graphics without activating a GPU or DCP driver here.
 
-J713 uses the shared internal-ESP EFI boot flow: the ESP UUID supplied by
-m1n1 selects ``EFI/BOOT/BOOTAA64.EFI``, with the prepared runtime FDT.
-Saved environment overrides remain effective.
+J713 uses the shared internal-ESP EFI boot flow (see "Boot command"): the
+ESP UUID supplied by m1n1 selects ``EFI/BOOT/BOOTAA64.EFI``, with the
+prepared runtime FDT.
 
 The shared post-M4 NVMe driver adopts the live ANS firmware session and
 keeps it running at OS handoff. Do not reset that coprocessor or reclaim

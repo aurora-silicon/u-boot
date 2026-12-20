@@ -92,12 +92,25 @@ static void apple_kbd_service_modifiers(struct input_config *input,
 				  old & HID_MOD_RIGHTGUI);
 }
 
+static bool apple_kbd_is_error_report(const u8 *keycode, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if (keycode[i] >= 0x01 && keycode[i] <= 0x03)
+			return true;
+	}
+
+	return false;
+}
+
 static void apple_kbd_service_key(struct input_config *input,
 				  struct apple_kbd_priv *priv,
-				  int i, int released)
+				  size_t i, int released)
 {
 	u8 *new;
 	u8 *old;
+	u8 usage;
 
 	if (released) {
 		new = priv->new.keycode;
@@ -107,10 +120,21 @@ static void apple_kbd_service_key(struct input_config *input,
 		old = priv->new.keycode;
 	}
 
-	if (memscan(new, old[i], sizeof(priv->new.keycode)) ==
-	    new + sizeof(priv->new.keycode) &&
-	    old[i] < ARRAY_SIZE(hid_kbd_keymap))
-		input_add_keycode(input, hid_kbd_keymap[old[i]], released);
+	usage = old[i];
+	if (usage <= 3 || usage >= ARRAY_SIZE(hid_kbd_keymap))
+		return;
+
+	/* Ignore duplicate usages within the same report. */
+	if (memscan(old, usage, i) != old + i)
+		return;
+
+	if (hid_kbd_keymap[usage] == KEY_RESERVED ||
+	    hid_kbd_keymap[usage] == 0xff)
+		return;
+
+	if (memscan(new, usage, sizeof(priv->new.keycode)) ==
+	    new + sizeof(priv->new.keycode))
+		input_add_keycode(input, hid_kbd_keymap[usage], released);
 }
 
 int apple_kbd_handle_report(struct input_config *input,
@@ -118,9 +142,9 @@ int apple_kbd_handle_report(struct input_config *input,
 			    void *data, size_t size)
 {
 	struct apple_kbd_report *report = data;
-	int i;
+	size_t i;
 
-	if (size < sizeof(struct apple_kbd_report))
+	if (!input || !priv || !data || size < sizeof(struct apple_kbd_report))
 		return -1;
 
 	if (report->reportid != KBD_REPORTID)
@@ -128,9 +152,19 @@ int apple_kbd_handle_report(struct input_config *input,
 
 	memcpy(&priv->new, report, sizeof(struct apple_kbd_report));
 	apple_kbd_service_modifiers(input, priv);
-	for (i = 0; i < sizeof(priv->new.keycode); i++) {
-		apple_kbd_service_key(input, priv, i, 1);
-		apple_kbd_service_key(input, priv, i, 0);
+	if (apple_kbd_is_error_report(priv->new.keycode,
+				      sizeof(priv->new.keycode))) {
+		/*
+		 * Preserve held keys across HID ErrorRollOver / POSTFail /
+		 * ErrorUndefined reports while retaining modifier updates.
+		 */
+		memcpy(priv->new.keycode, priv->old.keycode,
+		       sizeof(priv->new.keycode));
+	} else {
+		for (i = 0; i < sizeof(priv->new.keycode); i++)
+			apple_kbd_service_key(input, priv, i, 1);
+		for (i = 0; i < sizeof(priv->new.keycode); i++)
+			apple_kbd_service_key(input, priv, i, 0);
 	}
 	memcpy(&priv->old, &priv->new, sizeof(struct apple_kbd_report));
 

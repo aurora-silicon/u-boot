@@ -353,10 +353,13 @@ static int array_search(int *array, int count, int key)
 static int sort_array_by_ordering(int *dest, int count, int *order,
 				   int ocount)
 {
-	int temp[count];
+	int temp[INPUT_BUFFER_LEN];
 	int dest_count;
 	int same;	/* number of elements which are the same */
 	int i;
+
+	if (count <= 0 || count > INPUT_BUFFER_LEN)
+		return 0;
 
 	/* setup output items, copy items to be sorted into our temp area */
 	memcpy(temp, dest, count * sizeof(*dest));
@@ -392,6 +395,9 @@ static int sort_array_by_ordering(int *dest, int count, int *order,
 static int input_check_keycodes(struct input_config *config,
 			   int keycode[], int num_keycodes, int *same)
 {
+	if (num_keycodes < 0 || num_keycodes > INPUT_BUFFER_LEN)
+		return -1;
+
 	/* Select the 'plain' xlate table to start with */
 	if (!config->num_tables) {
 		debug("%s: No xlate tables: cannot decode keys\n", __func__);
@@ -402,7 +408,9 @@ static int input_check_keycodes(struct input_config *config,
 	*same = sort_array_by_ordering(keycode, num_keycodes,
 			config->prev_keycodes, config->num_prev_keycodes);
 
-	memcpy(config->prev_keycodes, keycode, num_keycodes * sizeof(int));
+	if (num_keycodes > 0)
+		memcpy(config->prev_keycodes, keycode,
+		       num_keycodes * sizeof(int));
 	config->num_prev_keycodes = num_keycodes;
 
 	return *same != num_keycodes;
@@ -526,13 +534,19 @@ static int input_keycodes_to_ascii(struct input_config *config,
 static int _input_send_keycodes(struct input_config *config, int keycode[],
 				int num_keycodes, bool do_send)
 {
-	char ch[num_keycodes * ANSI_CHAR_MAX];
-	int count, i, same = 0;
+	char ch[INPUT_BUFFER_LEN * ANSI_CHAR_MAX];
+	int count, i, ret, same = 0;
 	int is_repeat = 0;
 	unsigned delay_ms;
 
+	if (!config || num_keycodes < 0 || num_keycodes > INPUT_BUFFER_LEN)
+		return -1;
+
 	config->modifiers = 0;
-	if (!input_check_keycodes(config, keycode, num_keycodes, &same)) {
+	ret = input_check_keycodes(config, keycode, num_keycodes, &same);
+	if (ret < 0)
+		return -1;
+	if (!ret) {
 		/*
 		 * Same as last time - is it time for another repeat?
 		 * TODO(sjg@chromium.org) We drop repeats here and since
@@ -571,11 +585,15 @@ int input_send_keycodes(struct input_config *config, int keycode[],
 int input_add_keycode(struct input_config *config, int new_keycode,
 		      bool release)
 {
-	int keycode[INPUT_MAX_MODIFIERS + 1];
+	int keycode[INPUT_BUFFER_LEN];
 	int count, i;
 
+	if (!config)
+		return -1;
+
 	/* Add the old keycodes which are not removed by this new one */
-	for (i = 0, count = 0; i < config->num_prev_keycodes; i++) {
+	for (i = 0, count = 0;
+	     i < config->num_prev_keycodes && count < INPUT_BUFFER_LEN; i++) {
 		int code = config->prev_keycodes[i];
 
 		if (new_keycode == code) {
@@ -586,8 +604,11 @@ int input_add_keycode(struct input_config *config, int new_keycode,
 		keycode[count++] = code;
 	}
 
-	if (!release && new_keycode != -1)
+	if (!release && new_keycode != -1) {
+		if (count >= INPUT_BUFFER_LEN)
+			return -1;
 		keycode[count++] = new_keycode;
+	}
 	debug("\ncodes for %02x/%d: ", new_keycode, release);
 	for (i = 0; i < count; i++)
 		debug("%02x ", keycode[i]);

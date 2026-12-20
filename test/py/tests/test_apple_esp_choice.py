@@ -28,7 +28,8 @@ struct disk_partition { char uuid[UUID_STR_LEN + 1]; int bootable; };
 static struct { int uclass_id, devnum, part; } efi_system_partition;
 
 /* Test disk: argv[2..] are "uuid:flags", E = ESP, R = readable,
- * L = EFI/BOOT/BOOTAA64.EFI, V = vendorfw/firmware.cpio. */
+ * L = EFI/BOOT/BOOTAA64.EFI, V = vendorfw/firmware.cpio,
+ * I = aurora/install-ids. */
 static int nparts;
 static char *pid[16], *pflags[16];
 static const char *named, *legacy;
@@ -83,6 +84,8 @@ static int fs_exists(const char *path)
 		return has(p, 'L');
 	if (!strcmp(path, "vendorfw/firmware.cpio"))
 		return has(p, 'V');
+	if (!strcmp(path, "aurora/install-ids"))
+		return has(p, 'I');
 	return 0;
 }
 ''' + '@PRODUCTION@' + r'''
@@ -141,23 +144,35 @@ CASES = [
     # A stub and nothing with a loader: the stub, as before.
     ('stub-alone', STUB, [f'{STUB}:ER', f'{ROOT}:R'],
      '0:1', False, None),
-    # The named ESP is not on the disk and one ESP has a loader.
+    # The named ESP is not on the disk: never another installation's ESP,
+    # however many have a loader.
     ('named-absent-one', GONE, [f'{STUB}:ER', f'{OS_A}:ERLV'],
-     '0:2', True, OS_A),
-    # The named ESP is not on the disk and two have a loader.
+     '-', False, None),
     ('named-absent-two', GONE, [f'{OS_A}:ERLV', f'{OS_B}:ERLV'],
-     '0:1', False, None),
-    # The named ESP cannot be read: treated as absent.
+     '-', False, None),
+    # The named ESP cannot be read: still ours, so the boot fails on it
+    # rather than starting the other installation.
     ('named-unreadable-one', OS_A, [f'{OS_A}:ELV', f'{OS_B}:ERLV'],
-     '0:2', True, OS_B),
+     '0:1', False, None),
     ('named-unreadable-two', OS_A,
      [f'{OS_A}:ELV', f'{OS_B}:ERLV', f'{STUB}:ERLV'],
      '0:1', False, None),
-    # Nothing named (m1n1 kboot over the tether): as above.
+    # An ESP with only aurora/install-ids belongs to its installation: not
+    # a Stage 2 stub, even with exactly one other loader on the disk.
+    ('named-install-ids', OS_A, [f'{OS_A}:ERI', f'{OS_B}:ERLV'],
+     '0:1', False, None),
+    # Nothing named (m1n1 kboot over the tether): one ESP with a loader.
     ('none-named-one', '-', [f'{STUB}:ER', f'{OS_A}:ERLV'],
      '0:2', True, OS_A),
+    # Nothing named and two installations: refuse to guess.
     ('none-named-two', '-', [f'{OS_A}:ERLV', f'{OS_B}:ERLV'],
+     '-', False, None),
+    # Nothing named, one ESP without a loader: that ESP, as before.
+    ('none-named-single-esp', '-', [f'{OS_A}:ERV', f'{ROOT}:R'],
      '0:1', False, None),
+    # Nothing named, two ESPs without a loader: refuse to guess.
+    ('none-named-two-no-loader', '-', [f'{OS_A}:ERV', f'{OS_B}:ERV'],
+     '-', False, None),
     # Matching ignores UUID case, as before.
     ('named-upper-case', OS_B.upper(), [f'{OS_A}:ERLV', f'{OS_B}:ERLV'],
      '0:2', False, None),

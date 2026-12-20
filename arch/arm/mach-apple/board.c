@@ -1600,38 +1600,68 @@ static void apple_enforced_late_init(void)
 #define lmb_alloc(size, addr) lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE)
 
 /*
- * Aurora Silicon boot flow for J700 (T8140), J713 (T8132), J616s (T6040) and
- * J714c (T6050).
+ * Aurora Silicon boot flow, on every Mac.
  *
  * m1n1 hands U-Boot the Linux devicetree it prepared, with the kernel
  * command line in /chosen/bootargs.  First load the removable-media EFI
- * path from the internal ESP, which selects the installed EFI boot manager.
- * If that fails, boot the kernel and initramfs named by /chosen fallback
- * properties, then try generic bootflow.  Both direct and EFI boot pass
- * m1n1's devicetree (${fdtcontroladdr}).  With no
- * aurora,fallback-initrd, an initramfs m1n1 already loaded is used.
+ * path from this installation's internal ESP (fw_dev_part), which selects
+ * the installed EFI boot manager.  If that fails, boot the kernel and
+ * initramfs named by /chosen fallback properties from the same ESP.  Both
+ * direct and EFI boot pass m1n1's devicetree (${fdtcontroladdr}).  With no
+ * aurora,fallback-initrd, an initramfs m1n1 already loaded is used.  When
+ * nothing starts, say AURORA_UBOOT_BOOT_FAIL and stop: never a generic
+ * bootflow scan, which starts the first boot loader on the disk, another
+ * installation's included.  A USB disk boots only when the user asks for
+ * it at the prompt (run aurora_usb).
  *
- * Nothing here is set if the variable already exists, so a saved
- * uboot.env on the ESP can override any of it.
+ * These strings run in hush: no apostrophes (an unclosed single quote is
+ * a syntax error that runs none of the variable), and a message with a
+ * semicolon goes in double quotes.
+ *
+ * The boot policy is always the built-in one: a uboot.env saved by an
+ * older U-Boot holds that U-Boot's policy, such as an aurora_boot ending in
+ * "bootflow scan -b".  The fallback settings below it can be overridden.
  */
-static const char * const apple_efi_env[][2] = {
-	/*
-	 * Only this installation's ESP: a generic bootflow scan would start
-	 * the first boot loader on the disk, another installation's included.
-	 */
+#if CONFIG_BOOTDELAY == -2
+/* No way to stop autoboot, and no prompt after it: the boot command resets. */
+#define AURORA_USB_HINT ""
+#else
+#define AURORA_USB_HINT \
+	"; echo To start from a USB disk instead, type: run aurora_usb"
+#endif
+
+#define AURORA_BOOT_FAIL \
+	"echo \"AURORA_UBOOT_BOOT_FAIL: nothing on the ESP of this installation " \
+	"(${fw_dev_part}) started; other installations are not tried\"; " \
+	"run aurora_rescue"
+
+static const char * const apple_boot_policy_env[][2] = {
 	{ "aurora_boot",
 	  "run aurora_efi; "
 	  "echo AURORA_UBOOT_BOOT: fallback; run aurora_fallback; "
-	  "echo AURORA_UBOOT_BOOT_FAIL: nothing on this installation's ESP (${fw_dev_part}) started; "
-	  "other installations are not tried; run aurora_rescue" },
+	  AURORA_BOOT_FAIL },
+	/*
+	 * The same under UEFI Secure Boot, without aurora_fallback: bootefi
+	 * checks the loader's signature (LoadImage), booti would check nothing.
+	 */
+	{ "aurora_boot_verified",
+	  "run aurora_efi; "
+	  AURORA_BOOT_FAIL },
 	{ "aurora_efi",
 	  "if test -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI && "
 	  "bootefi ${kernel_addr_r} ${fdtcontroladdr}; fi" },
 	/* Do not restart the HID transport from a failed EFI boot path. */
 	{ "aurora_rescue",
-	  "echo; echo This installation could not be started from its own EFI partition, and other installations are not tried.; "
-	  "echo Turn the Mac off, then hold the power button to choose another startup disk or open Recovery." },
+	  "echo; echo \"This installation could not be started from its own EFI partition, and other installations are not tried.\"; "
+	  "echo \"Turn the Mac off, then hold the power button to choose another startup disk or open Recovery.\""
+	  AURORA_USB_HINT },
+	/* Only on request: the first boot loader on a USB disk. */
+	{ "aurora_usb", "usb start; bootflow scan -b usb" },
+};
+
+/* Nothing here is set if the variable already exists (saved uboot.env). */
+static const char * const apple_efi_env[][2] = {
 	{ "aurora_fallback",
 	  "if test -n \"${aurora_fallback_image}\" -a -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} ${aurora_fallback_image} && "
@@ -1650,6 +1680,16 @@ static const char * const apple_efi_env[][2] = {
 	  "setenv aurora_initrd ${aurora_loader_initrd}; "
 	  "else setenv aurora_initrd -; fi" },
 };
+
+/*
+ * A command that looks for boot loaders on every partition: the generic
+ * bootflow scan, or the distro boot scripts of older environments.  Either
+ * can start another installation's boot loader.
+ */
+static bool apple_cmd_scans_disk(const char *cmd)
+{
+	return strstr(cmd, "bootflow scan") || strstr(cmd, "distro_bootcmd");
+}
 
 /* The initramfs the boot loader placed in memory, as "start:size" */
 static void apple_loader_initrd(ofnode chosen)
@@ -1672,18 +1712,36 @@ static void apple_efi_late_init(void)
 	ofnode chosen;
 	int i;
 
+	for (i = 0; i < ARRAY_SIZE(apple_boot_policy_env); i++)
+		env_set(apple_boot_policy_env[i][0], apple_boot_policy_env[i][1]);
 	for (i = 0; i < ARRAY_SIZE(apple_efi_env); i++) {
 		if (!env_get(apple_efi_env[i][0]))
 			env_set(apple_efi_env[i][0], apple_efi_env[i][1]);
 	}
 
 	/*
-	 * Under UEFI Secure Boot the configured bootcmd stays: aurora_boot
-	 * falls back to booti, which no signature check covers.
+	 * Boot this installation's ESP only. The default bootcmd, a generic
+	 * "bootflow scan -b", starts the EFI boot manager's entries and then the
+	 * first EFI loader on the disk, which can be another installation's:
+	 * with Fedora and Debian side by side on a J616s, Debian's startup disk
+	 * came up in Fedora. Under UEFI Secure Boot aurora_boot_verified leaves
+	 * out the booti fallback, which no signature check covers.
+	 *
+	 * A saved bootcmd that scans the disk (an older U-Boot default) or is
+	 * empty is replaced the same way; any other saved bootcmd is the
+	 * user's own.  With no prompt to stop autoboot there is no prompt
+	 * after a failed boot either: reset.
 	 */
-	if (!IS_ENABLED(CONFIG_EFI_SECURE_BOOT) &&
-	    !strcmp(env_get("bootcmd") ?: "", CONFIG_BOOTCOMMAND))
-		env_set("bootcmd", "run aurora_boot");
+	str = env_get("bootcmd") ?: "";
+	if (!strcmp(str, CONFIG_BOOTCOMMAND) || !*str ||
+	    apple_cmd_scans_disk(str)) {
+		if (!IS_ENABLED(CONFIG_EFI_SECURE_BOOT))
+			env_set("bootcmd", "run aurora_boot");
+		else if (CONFIG_BOOTDELAY == -2)
+			env_set("bootcmd", "run aurora_boot_verified; sleep 10; reset");
+		else
+			env_set("bootcmd", "run aurora_boot_verified");
+	}
 	if (!strcmp(env_get("boot_targets") ?: "", "nvme usb"))
 		env_set("boot_targets", "nvme");
 
@@ -1867,17 +1925,11 @@ int board_late_init(void)
 				 apple_mtp_keyboard_enabled();
 	}
 	/*
-	 * EFI boot policy is independent of keyboard discovery.
-	 * Post-M3 Macs (identified by their post-M4 ANS2 NVMe block) and
-	 * Macs whose MTP helper is kept running for the OS boot their named
-	 * internal ESP via aurora_boot instead of generic bootflow scan.
-	 * J613 (M3 Air) keeps its board check for older devicetrees that
-	 * omit apple,rtkit-keep-running.
+	 * Every Mac boots only its own installation, from the ESP the boot
+	 * loader named: a generic bootflow scan would start the first boot
+	 * loader on the disk, another installation's included.
 	 */
-	if (apple_rtkit_helper_any_keeps_running() ||
-	    apple_nvme_has_post_m4() ||
-	    of_machine_is_compatible("apple,j613"))
-		apple_efi_late_init();
+	apple_efi_late_init();
 
 	apple_typec_late_init(start_keyboard);
 

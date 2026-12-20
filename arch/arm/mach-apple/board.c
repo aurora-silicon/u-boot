@@ -1184,21 +1184,26 @@ u64 get_page_table_size(void)
  * loader names in /chosen/aurora,efi-system-partition (falling back to
  * /chosen/asahi,efi-system-partition; LEGACY-ASAHI(2027-02-28)).
  *
- * Another ESP is used only when the named one does not belong to an
- * install: it is not on the disk, U-Boot cannot read it, or it holds
- * neither an EFI boot loader nor vendor firmware (a stub ESP that only
- * carries Stage 2, as on the J616s, where Fedora has its own ESP).  Even
- * then the other ESP must be the only one on the disk with an EFI boot
- * loader, since with two installs side by side U-Boot cannot tell which
- * is ours.  The OS is then told that ESP (see ft_board_setup()), since its
- * firmware and boot files live there.
+ * Several installations can sit side by side on one disk, each with its
+ * own ESP, and U-Boot must never start another installation's boot
+ * loader: that boots the wrong system with this one's handoff.  So when
+ * an ESP is named, U-Boot uses it, or no ESP on that disk.
  *
- * An ESP that holds vendorfw/ belongs to the install that put it there.
- * When it is named it is always used, with or without an EFI boot loader,
- * and the normal boot flow takes over from it.
+ * One layout is the exception: a stub ESP that only carries Stage 2, as
+ * on early J616s installs, where Fedora has its own ESP.  When the named
+ * ESP is readable, belongs to no install (it holds no EFI boot loader, no
+ * vendorfw/ and no aurora/install-ids) and exactly one other ESP on the
+ * disk has an EFI boot loader, that ESP is used and the OS is told (see
+ * ft_board_setup()), since its firmware and boot files live there.  An
+ * ESP that is named but missing or unreadable is never replaced.
+ *
+ * Only when no ESP is named at all (an older boot loader) does U-Boot
+ * pick one itself, and only if exactly one ESP could be meant.
  */
 #define ASAHI_EFI_LOADER	"EFI/BOOT/BOOTAA64.EFI"
 #define ASAHI_VENDORFW		"vendorfw/firmware.cpio"
+/* Written by the Aurora installer to every ESP it creates for an install. */
+#define AURORA_INSTALL_IDS	"aurora/install-ids"
 
 static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
 {
@@ -1267,18 +1272,20 @@ static bool aurora_esp_uuid_on_nvme(const char *uuid)
 
 /* What one disk holds, as seen by asahi_esp_devpart(). */
 struct asahi_esp_scan {
+	bool asked;		/* the boot loader named an ESP */
 	int named;		/* ESP with the named UUID, or 0 */
 	bool named_readable;	/* U-Boot can read its file system */
-	bool named_owned;	/* it holds an EFI boot loader or vendorfw/ */
+	bool named_owned;	/* it holds an EFI loader, vendorfw/ or install IDs */
 	int first;		/* first ESP on the disk, or 0 */
 	int other;		/* first other ESP with an EFI boot loader, or 0 */
 	int others;		/* number of other ESPs with an EFI boot loader */
+	int esps;		/* number of ESPs on the disk */
 };
 
 enum asahi_esp_choice {
 	ASAHI_ESP_NONE,
 	ASAHI_ESP_NAMED,	/* the named ESP, /chosen unchanged */
-	ASAHI_ESP_FIRST,	/* named ESP absent, no single other: the first ESP */
+	ASAHI_ESP_FIRST,	/* none named, the only ESP, no EFI loader anywhere */
 	ASAHI_ESP_OTHER,	/* scan->other, and /chosen is told about it */
 };
 
@@ -1286,11 +1293,18 @@ static enum asahi_esp_choice asahi_esp_choose(const struct asahi_esp_scan *scan)
 {
 	if (scan->named && scan->named_readable && scan->named_owned)
 		return ASAHI_ESP_NAMED;
-	if (scan->others == 1)
+	/* A Stage 2-only stub ESP beside its installation's own ESP. */
+	if (scan->named && scan->named_readable && scan->others == 1)
 		return ASAHI_ESP_OTHER;
+	/* Ours, even if it cannot start: fail on it, not on someone else's. */
 	if (scan->named)
 		return ASAHI_ESP_NAMED;
-	if (scan->first)
+	/* Named but not on this disk: never another installation's ESP. */
+	if (scan->asked)
+		return ASAHI_ESP_NONE;
+	if (scan->others == 1)
+		return ASAHI_ESP_OTHER;
+	if (scan->others == 0 && scan->first && scan->esps == 1)
 		return ASAHI_ESP_FIRST;
 	return ASAHI_ESP_NONE;
 }
@@ -1360,6 +1374,7 @@ static char *asahi_esp_devpart(void)
 			continue;
 
 		memset(&scan, 0, sizeof(scan));
+		scan.asked = uuid != NULL;
 		named_uuid[0] = other_uuid[0] = first_uuid[0] = '\0';
 		for (p = 1; p <= MAX_SEARCH_PARTITIONS; p++) {
 			if (part_get_info(nvme_blk, p, &info) < 0)
@@ -1367,6 +1382,7 @@ static char *asahi_esp_devpart(void)
 			if (!(info.bootable & PART_EFI_SYSTEM_PARTITION))
 				continue;
 
+			scan.esps++;
 			if (!scan.first) {
 				scan.first = p;
 				strlcpy(first_uuid, info.uuid, sizeof(first_uuid));
@@ -1380,7 +1396,8 @@ static char *asahi_esp_devpart(void)
 					fs_close();
 				scan.named_owned =
 					asahi_esp_has(nvme_blk, p, ASAHI_EFI_LOADER) ||
-					asahi_esp_has(nvme_blk, p, ASAHI_VENDORFW);
+					asahi_esp_has(nvme_blk, p, ASAHI_VENDORFW) ||
+					asahi_esp_has(nvme_blk, p, AURORA_INSTALL_IDS);
 				continue;
 			}
 			if (asahi_esp_has(nvme_blk, p, ASAHI_EFI_LOADER)) {
@@ -1418,6 +1435,9 @@ static char *asahi_esp_devpart(void)
 			       scan.others, scan.first);
 			break;
 		case ASAHI_ESP_NONE:
+			if (scan.asked && scan.first)
+				printf("ESP: the named ESP %.36s is not on NVMe disk %d; not using another installation's ESP\n",
+				       uuid, devnum);
 			break;
 		}
 
@@ -1595,18 +1615,23 @@ static void apple_enforced_late_init(void)
  * uboot.env on the ESP can override any of it.
  */
 static const char * const apple_efi_env[][2] = {
+	/*
+	 * Only this installation's ESP: a generic bootflow scan would start
+	 * the first boot loader on the disk, another installation's included.
+	 */
 	{ "aurora_boot",
 	  "run aurora_efi; "
 	  "echo AURORA_UBOOT_BOOT: fallback; run aurora_fallback; "
-	  "echo AURORA_UBOOT_BOOT: bootflow; bootflow scan -b; "
-	  "echo AURORA_UBOOT_BOOT_FAIL: no bootable entry; run aurora_rescue" },
+	  "echo AURORA_UBOOT_BOOT_FAIL: nothing on this installation's ESP (${fw_dev_part}) started; "
+	  "other installations are not tried; run aurora_rescue" },
 	{ "aurora_efi",
 	  "if test -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI && "
 	  "bootefi ${kernel_addr_r} ${fdtcontroladdr}; fi" },
 	/* Do not restart the HID transport from a failed EFI boot path. */
 	{ "aurora_rescue",
-	  "echo; echo Nothing could be booted. Use the serial console or reset." },
+	  "echo; echo This installation could not be started from its own EFI partition, and other installations are not tried.; "
+	  "echo Turn the Mac off, then hold the power button to choose another startup disk or open Recovery." },
 	{ "aurora_fallback",
 	  "if test -n \"${aurora_fallback_image}\" -a -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} ${aurora_fallback_image} && "

@@ -58,6 +58,12 @@ efi_status_t efi_var_to_storage(void)
 	int r;
 	static bool once;
 
+	if (efi_aurora_enforce_policy()) {
+		log_debug("Not writing %s under enforced boot policy\n",
+			  EFI_VAR_FILE_NAME);
+		return EFI_WRITE_PROTECTED;
+	}
+
 	ret = efi_var_collect(&buf, &len, EFI_VARIABLE_NON_VOLATILE);
 	if (ret != EFI_SUCCESS)
 		goto error;
@@ -104,6 +110,12 @@ efi_status_t efi_var_from_storage(void)
 	loff_t len;
 	efi_status_t ret;
 	int r;
+
+	if (efi_aurora_enforce_policy()) {
+		log_warning("%s refused under enforced boot policy\n",
+			    EFI_VAR_FILE_NAME);
+		return EFI_SUCCESS;
+	}
 
 	buf = calloc(1, EFI_VAR_BUF_SIZE);
 	if (!buf) {

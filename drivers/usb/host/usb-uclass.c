@@ -404,12 +404,17 @@ int usb_init(void)
 
 	uc_priv = uclass_get_priv(uc);
 
+	/*
+	 * Bring the controllers up one at a time. device_probe() marks a device
+	 * active before its probe has finished, so a second controller probed
+	 * meanwhile could use a shared parent, such as a power domain, that is
+	 * only half set up. The long waits are in the scan below.
+	 */
 	uclass_foreach_dev(bus, uc) {
 		usb_init_bus(bus);
+		if (CONFIG_IS_ENABLED(UTHREAD))
+			run_threads();
 	}
-
-	if (CONFIG_IS_ENABLED(UTHREAD))
-		run_threads();
 
 	/*
 	 * lowlevel init done, now scan the bus for devices i.e. search HUBs

@@ -1058,11 +1058,13 @@ static const struct mm_region t8152_io_map[] = {
 
 /*
  * The MMU map: the SoC's I/O regions from the table above, then every DRAM
- * bank the boot loader describes, then the framebuffer, then a terminator.
+ * bank the boot loader describes, then the framebuffers, then a terminator.
  */
 #define APPLE_MAX_IO_REGIONS	24
+#define APPLE_MAX_FRAMEBUFFERS	4
 static struct mm_region apple_mem_map[APPLE_MAX_IO_REGIONS +
-				       CONFIG_NR_DRAM_BANKS + 2];
+				       CONFIG_NR_DRAM_BANKS +
+				       APPLE_MAX_FRAMEBUFFERS + 1];
 
 struct mm_region *mem_map = apple_mem_map;
 
@@ -1150,6 +1152,40 @@ static bool apple_dram_is_path(const void *fdt, int node)
 	       (!name[6] || name[6] == '@');
 }
 
+/*
+ * The framebuffers, found on the same walk for build_mem_map(). The boot loader
+ * describes one for each display it has lit: the first under /chosen, a second
+ * one at the root, because Linux only looks at the first one under /chosen.
+ */
+static struct {
+	int count;
+	struct {
+		phys_addr_t start;
+		phys_size_t size;
+	} fb[APPLE_MAX_FRAMEBUFFERS];
+} apple_fbs __section(".data");
+
+static void apple_fb_add(const void *fdt, int node, int depth)
+{
+	const char *name = fdt_get_name(fdt, node, NULL);
+	phys_addr_t start;
+	phys_size_t size;
+
+	if (!name || strncmp(name, "framebuffer", 11) ||
+	    fdt_node_check_compatible(fdt, node, "simple-framebuffer") ||
+	    !ofnode_is_enabled(offset_to_ofnode(node)) ||
+	    apple_dram_entry(fdt, node, depth, 0, &start, &size) || !size)
+		return;
+	if (apple_fbs.count == APPLE_MAX_FRAMEBUFFERS) {
+		log_err("Apple: more than %d framebuffers\n",
+			APPLE_MAX_FRAMEBUFFERS);
+		return;
+	}
+	apple_fbs.fb[apple_fbs.count].start = start;
+	apple_fbs.fb[apple_fbs.count].size = size;
+	apple_fbs.count++;
+}
+
 int dram_init(void)
 {
 	const void *fdt = gd->fdt_blob;
@@ -1161,11 +1197,13 @@ int dram_init(void)
 	apple_dram.ret = -EINVAL;
 	apple_dram.ranges = 0;
 	apple_dram.banks = 0;
+	apple_fbs.count = 0;
 
 	for (node = fdt_next_node(fdt, -1, &depth); node >= 0 && depth >= 0;
 	     node = fdt_next_node(fdt, node, &depth)) {
 		if (path < 0 && depth == 1 && apple_dram_is_path(fdt, node))
 			path = node;
+		apple_fb_add(fdt, node, depth);
 		if (!apple_dram_is_memory(fdt, node))
 			continue;
 
@@ -1249,10 +1287,7 @@ static void apple_map_region(int slot, phys_addr_t base, phys_size_t size,
 void build_mem_map(void)
 {
 	const struct mm_region *io;
-	ofnode node;
-	fdt_addr_t base;
-	fdt_size_t size;
-	int nio, slot, bank;
+	int nio, slot, bank, i;
 
 	if (of_machine_is_compatible("apple,t8103") ||
 	    of_machine_is_compatible("apple,t8112"))
@@ -1308,18 +1343,13 @@ void build_mem_map(void)
 				 PTE_BLOCK_INNER_SHARE);
 	}
 
-	node = ofnode_path("/chosen/framebuffer");
-	if (!ofnode_valid(node))
-		return;
-
-	base = ofnode_get_addr_size(node, "reg", &size);
-	if (base == FDT_ADDR_T_NONE)
-		return;
-
-	apple_map_region(slot, base, size,
-			 PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) |
-			 PTE_BLOCK_INNER_SHARE |
-			 PTE_BLOCK_PXN | PTE_BLOCK_UXN);
+	/* They are outside the DRAM banks, and the video code draws on any */
+	for (i = 0; i < apple_fbs.count; i++)
+		apple_map_region(slot++, apple_fbs.fb[i].start,
+				 apple_fbs.fb[i].size,
+				 PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) |
+				 PTE_BLOCK_INNER_SHARE |
+				 PTE_BLOCK_PXN | PTE_BLOCK_UXN);
 }
 
 void enable_caches(void)

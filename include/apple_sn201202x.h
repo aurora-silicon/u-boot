@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef _APPLE_SN201202X_H
+#define _APPLE_SN201202X_H
+
+#include <dm/ofnode.h>
+
+struct udevice;
+
+/**
+ * apple_sn201202x_get_by_phy() - the port controller of a Type-C PHY's port
+ * @phy:	the PHY's node
+ * @devp:	the controller's device, probed
+ * Return: 0, or -ENOENT if the device tree gives the PHY no such controller
+ */
+int apple_sn201202x_get_by_phy(ofnode phy, struct udevice **devp);
+
+/**
+ * apple_sn201202x_host_power() - power the port's partner for the port's host
+ * @dev:	the controller
+ *
+ * Takes a controller in its boot power state to S0 and waits for a partner to
+ * attach. A controller found in S0, or not in its plain application mode, is
+ * left as it is. Called again for a controller it took to S0 before, it only
+ * tells whether a partner is attached.
+ *
+ * Return: 1 if a partner attached to a port powered here, 0 if none did or the
+ * controller was left as it is, a negative errno if the controller did not
+ * answer as expected
+ */
+int apple_sn201202x_host_power(struct udevice *dev);
+
+/**
+ * apple_sn201202x_host_power_off() - end what apple_sn201202x_host_power() did
+ * @dev:	the controller
+ *
+ * Sends a controller that apple_sn201202x_host_power() took to S0 back to its
+ * boot power state, where its partner has no power. Any other controller, and
+ * one whose partner supplies the machine, is left as it is.
+ *
+ * It returns while the controller is still restarting. The next
+ * apple_sn201202x_host_power() and the removal of @dev wait for that.
+ *
+ * Return: 0, or a negative errno if the controller did not answer
+ */
+int apple_sn201202x_host_power_off(struct udevice *dev);
+
+#endif

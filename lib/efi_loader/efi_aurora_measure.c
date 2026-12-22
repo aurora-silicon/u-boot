@@ -53,7 +53,8 @@ static void save_prop(const void *fdt, int node, struct saved_prop *sp)
 	int len;
 	const char *v = fdt_getprop(fdt, node, sp->name, &len);
 
-	sp->present = v && len > 0 && len <= (int)sizeof(sp->val);
+	sp->present = v && len > 0 && len <= (int)sizeof(sp->val) &&
+		      !v[len - 1];
 	if (sp->present)
 		memcpy(sp->val, v, len);
 }

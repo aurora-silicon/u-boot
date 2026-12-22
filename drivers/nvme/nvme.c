@@ -1191,6 +1191,9 @@ int nvme_init(struct udevice *udev)
 	return 0;
 
 free_id:
+	/* Block devices already created point at ndev, which is freed next */
+	device_chld_remove(udev, NULL, DM_REMOVE_NORMAL);
+	device_chld_unbind(udev, NULL);
 	free(id);
 free_prp_pool:
 	free((void *)ndev->prp_pool);

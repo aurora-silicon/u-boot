@@ -166,3 +166,17 @@ static int dm_test_nvme_setup_queue_fail(struct unit_test_state *uts)
 	return 0;
 }
 DM_TEST(dm_test_nvme_setup_queue_fail, 0);
+
+/* A failure after the first namespace leaves no block device behind */
+static int dm_test_nvme_namespace_fail(struct unit_test_state *uts)
+{
+	struct udevice *dev;
+
+	ut_assertok(fake_nvme_bind(uts, &dev));
+	fake.fail_nsid = 2;
+	ut_asserteq(-EIO, device_probe(dev));
+	ut_assert(!device_has_children(dev));
+
+	return 0;
+}
+DM_TEST(dm_test_nvme_namespace_fail, 0);

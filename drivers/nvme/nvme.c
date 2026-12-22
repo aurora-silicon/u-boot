@@ -367,7 +367,7 @@ static struct nvme_queue *nvme_alloc_queue(struct nvme_dev *dev,
 
 	nvmeq->sq_cmds = (void *)memalign(4096, NVME_SQ_SIZE(depth));
 	if (!nvmeq->sq_cmds)
-		goto free_queue;
+		goto free_cqes;
 	memset((void *)nvmeq->sq_cmds, 0, NVME_SQ_SIZE(depth));
 
 	nvmeq->dev = dev;
@@ -377,16 +377,19 @@ static struct nvme_queue *nvme_alloc_queue(struct nvme_dev *dev,
 	nvmeq->q_db = &dev->dbs[qid * 2 * dev->db_stride];
 	nvmeq->q_depth = depth;
 	nvmeq->qid = qid;
+
+	ops = (struct nvme_ops *)dev->udev->driver->ops;
+	if (ops && ops->setup_queue && ops->setup_queue(nvmeq))
+		goto free_sq_cmds;
+
 	dev->queue_count++;
 	dev->queues[qid] = nvmeq;
 
-	ops = (struct nvme_ops *)dev->udev->driver->ops;
-	if (ops && ops->setup_queue)
-		ops->setup_queue(nvmeq);
-
 	return nvmeq;
 
- free_queue:
+ free_sq_cmds:
+	free(nvmeq->sq_cmds);
+ free_cqes:
 	free((void *)nvmeq->cqes);
  free_nvmeq:
 	free(nvmeq);

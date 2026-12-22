@@ -78,6 +78,7 @@ obj-y += fdtdec.o
 obj-$(CONFIG_MTD_RAW_NAND) += nand.o
 obj-$(CONFIG_IP_DEFRAG) += net_defrag.o
 obj-$(CONFIG_UT_DM) += nop.o
+obj-$(CONFIG_NVME) += nvme.o
 obj-y += ofnode.o
 obj-y += ofread.o
 obj-y += of_extra.o

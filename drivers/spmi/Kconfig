@@ -8,6 +8,14 @@ config SPMI
 	  SPMI (System Power Management Interface) bus is used
 	  to connect PMIC devices on various SoCs.
 
+config SPMI_APPLE
+	bool "Support Apple SPMI bus"
+	depends on SPMI && ARCH_APPLE
+	help
+	  Support the SPMI controller of Apple SoCs from the T8142 generation
+	  on (apple,t8142-spmi). The USB Type-C port controllers of these
+	  machines are on this bus.
+
 config SPMI_MSM
 	bool "Support Qualcomm SPMI bus"
 	depends on SPMI

@@ -105,6 +105,29 @@ static void check_banks(const char *name, unsigned banks, bool framebuffer)
             assert(covered);
         }
     }
+    if (!strcmp(soc, "apple,t6050")) {
+        /* Die 0's PMGR, NVMe and a rear USB port; then the M5 Ultra's die 1: the
+         * PMGR and the front ports' USB controllers and DARTs (J775d). */
+        const u64 windows[][2] = {{0x280600000ULL, 0x4000ULL},
+                                  {0x45dcc0000ULL, 0x10000ULL},
+                                  {0x2aa280000ULL, 0x11800ULL},
+                                  {0x1cb0000000ULL, 0x10000000ULL},
+                                  {0xb80000000ULL, 0x60000000ULL},
+                                  {0x4280600000ULL, 0x4000ULL},
+                                  {0x4288300000ULL, 0xc000ULL},
+                                  {0x42a2280000ULL, 0x11800ULL},
+                                  {0x42a2f00000ULL, 0x8c000ULL},
+                                  {0x42aa280000ULL, 0x11800ULL},
+                                  {0x42aaf00000ULL, 0x8c000ULL}};
+        for (unsigned w = 0; w < sizeof(windows) / sizeof(windows[0]); w++) {
+            bool covered = false;
+            for (unsigned m = 0; m < slot; m++)
+                if (mem_map[m].phys <= windows[w][0] &&
+                    mem_map[m].phys + mem_map[m].size >= windows[w][0] + windows[w][1])
+                    covered = true;
+            assert(covered);
+        }
+    }
     if (!strcmp(soc, "apple,t8152")) {
         /* DockChannel, WDT, ANS mailbox, SART, NVMe and ANS ASC must be mapped. */
         const u64 windows[][2] = {{0x308128000ULL, 0x8000ULL},

@@ -546,6 +546,11 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 	/* allocate input buffer aligned and sized to USB DMA alignment */
 	data->new = memalign(USB_DMA_MINALIGN,
 		roundup(USB_KBD_BOOT_REPORT_SIZE, USB_DMA_MINALIGN));
+	if (!data->new) {
+		printf("USB KBD: Error allocating input buffer\n");
+		free(data);
+		return 0;
+	}
 
 	data->ifnum = ifnum;
 
@@ -599,6 +604,10 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
 		printf("Failed to get keyboard state from device %04x:%04x\n",
 		       dev->descriptor.idVendor, dev->descriptor.idProduct);
 		/* Abort, we don't want to use that non-functional keyboard. */
+		dev->irq_handle = NULL;
+		dev->privptr = NULL;
+		free(data->new);
+		free(data);
 		return 0;
 	}
 
@@ -682,7 +691,8 @@ err_dereg:
 			stdio_deregister_dev(sdev, true);
 	}
 err_untrack:
-	usb_kbd_count--;
+	usb_kbd_devs[--usb_kbd_count] = NULL;
+	dev->irq_handle = NULL;
 	data = dev->privptr;
 	if (data) {
 #ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
@@ -737,9 +747,15 @@ static int usb_kbd_remove(struct udevice *dev)
 	if (idx >= 0) {
 		for (i = idx; i < usb_kbd_count - 1; i++)
 			usb_kbd_devs[i] = usb_kbd_devs[i + 1];
-		usb_kbd_count--;
+		usb_kbd_devs[--usb_kbd_count] = NULL;
+		if (usb_kbd_count > 0) {
+			sdev = stdio_get_by_name(DEVNAME);
+			if (sdev && sdev->priv == udev)
+				sdev->priv = usb_kbd_devs[0];
+		}
 	}
 
+	udev->irq_handle = NULL;
 	data = udev->privptr;
 	if (data) {
 #ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE

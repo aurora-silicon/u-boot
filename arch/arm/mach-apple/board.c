@@ -841,9 +841,7 @@ static const struct mm_region t8140_io_map[] = {
 };
 
 /*
- * Apple M4 Pro (T6040; its blocks carry T6041 compatibles), also used for the
- * M5 Max (T6050), whose register blocks, APCIE ECAM and PCIe windows sit at
- * the same addresses (its GPU above 0x23_0000_0000 is left unmapped).  Every register
+ * Apple M4 Pro (T6040; its blocks carry T6041 compatibles).  Every register
  * block in the J616s devicetree below DRAM lies in 0x2_0000_0000 to
  * 0x6_0000_0000, apart from the APCIE ECAM and the PCIe windows.
  */
@@ -871,6 +869,51 @@ static const struct mm_region t6040_io_map[] = {
 		.size = SZ_1G + SZ_512M,
 		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRE) |
 			 PTE_BLOCK_INNER_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}
+};
+
+/*
+ * Apple M5 Max and M5 Ultra (T6050).  The blocks U-Boot uses on die 0 sit
+ * where the M4 Pro's do.  The Ultra's second die repeats them 0x40_0000_0000
+ * higher, among them the power domains and USB controllers of the Mac
+ * Studio's front ports.  Both parts use the same compatible.  The M5 Max has
+ * no devicetree nodes in the second range, so nothing there is accessed.
+ * Blocks above 0x22_0000_0000 on die 0 (GPU, memory controllers), and their
+ * copies on die 1, are left unmapped: U-Boot has no driver that uses them.
+ */
+static const struct mm_region t6050_io_map[] = {
+	{
+		/* I/O */
+		.virt = 0x200000000,
+		.phys = 0x200000000,
+		.size = 16UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* APCIE ECAM (the DT's config reg) */
+		.virt = 0x1cb0000000,
+		.phys = 0x1cb0000000,
+		.size = SZ_256M,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* APCIE endpoint windows (both DT ranges) */
+		.virt = 0xb80000000,
+		.phys = 0xb80000000,
+		.size = SZ_1G + SZ_512M,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRE) |
+			 PTE_BLOCK_INNER_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* Die 1 I/O */
+		.virt = 0x4200000000,
+		.phys = 0x4200000000,
+		.size = 16UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
 			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
 	}
 };
@@ -1125,9 +1168,10 @@ void build_mem_map(void)
 	else if (of_machine_is_compatible("apple,t8140"))
 		APPLE_IO_MAP(t8140_io_map);
 	else if (of_machine_is_compatible("apple,t6040") ||
-		 of_machine_is_compatible("apple,t6041") ||
-		 of_machine_is_compatible("apple,t6050"))
+		 of_machine_is_compatible("apple,t6041"))
 		APPLE_IO_MAP(t6040_io_map);
+	else if (of_machine_is_compatible("apple,t6050"))
+		APPLE_IO_MAP(t6050_io_map);
 	else if (of_machine_is_compatible("apple,t8142"))
 		APPLE_IO_MAP(t8142_io_map);
 	else if (of_machine_is_compatible("apple,t8152"))

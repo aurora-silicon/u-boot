@@ -139,3 +139,52 @@ def test_code_the_tool_cannot_read_is_an_error():
         tool.chip_maps(BOARD.replace('.size = SZ_1G,', '.size = NEW_SIZE,', 1))
     with pytest.raises(tool.Bad):
         tool.chip_maps(BOARD.replace('of_machine_is_compatible', 'is_soc'))
+
+
+def prove(tmp_path, chip, drivers=None, edit=lambda s: s):
+    run(tmp_path, chip, edit=edit)
+    _, lines = tool.proof((tmp_path / 'mac.dtb').read_bytes(), CHIPS, DRIVERS,
+                          drivers or tool.Drivers(REPO))
+    assert len({line[0] for line in lines}) == len(lines)
+    return {name: (ok, why, limit) for name, ok, why, limit in lines}
+
+
+def test_the_proof_of_a_covered_mac_has_no_failure(tmp_path):
+    lines = prove(tmp_path, 'apple,t6022')
+    assert not [name for name, line in lines.items() if line[0] is False]
+    assert {'chip-listed', 'registers-mapped', 'disk-driver', 'usb-driver', 'keyboard-driver',
+            'panic-list', 'panic-page-tables', 'panic-disk-stop',
+            'panic-keyboard-handover'} == set(lines)
+
+
+def test_the_proof_fails_for_chip_die_and_disk(tmp_path):
+    lines = prove(tmp_path, 'apple,t9999')
+    assert lines['chip-listed'][0] is False and lines['registers-mapped'][0] is False
+    assert prove(tmp_path, 'apple,t6021')['registers-mapped'][0] is False
+    no_disk = lambda s: s.replace('nvme-ans2', 'nvme-new')
+    assert prove(tmp_path, 'apple,t6022', edit=no_disk)['disk-driver'][0] is False
+    mailbox = lambda s: s.replace('status = "okay";', 'mboxes = <&mb>;', 1).replace(
+        'soc@2200000000 {', 'mb: mb { compatible = "apple,new-mailbox"; #mbox-cells = <0>; };'
+        'soc@2200000000 {')
+    assert prove(tmp_path, 'apple,t6022', edit=mailbox)['disk-driver'][0] is False
+
+
+def test_the_proof_names_a_port_u_boot_leaves_out(tmp_path):
+    phy = lambda s: s.replace('power-domains = <&ps>;', 'power-domains = <&ps>; phys = <&phy>;'
+                              ).replace('soc@2200000000 {', 'phy: phy { compatible = '
+                                        '"apple,new-phy"; #phy-cells = <0>; };soc@2200000000 {')
+    assert prove(tmp_path, 'apple,t6022')['usb-driver'][2] == ''
+    ok, why, limit = prove(tmp_path, 'apple,t6022', edit=phy)['usb-driver']
+    assert ok and 'apple,new-phy' in why and limit == 'no USB on 1 of 1 ports in U-Boot'
+
+
+def test_a_disk_that_has_to_stop_is_left_open(tmp_path):
+    live = lambda s: s.replace('"apple,nvme-ans2", "apple,t8103', '"apple,t6050')
+    assert prove(tmp_path, 'apple,t6022')['panic-disk-stop'][0] is None
+    assert prove(tmp_path, 'apple,t6022', edit=live)['panic-disk-stop'][0] is True
+
+
+def test_a_new_panic_fails_the_proof(tmp_path, monkeypatch):
+    monkeypatch.delitem(tool.PANICS, 'Unsupported SoC')
+    line = prove(tmp_path, 'apple,t6022', tool.Drivers(REPO))['panic-list']
+    assert line[0] is False and 'board.c: Unsupported SoC' in line[1]

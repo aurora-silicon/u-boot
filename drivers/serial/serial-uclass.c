@@ -186,10 +186,37 @@ int fetch_baud_from_dtb(void)
 	return baud_value;
 }
 
+#if CONFIG_IS_ENABLED(SERIAL_PRESENT)
+/*
+ * Before relocation the data cache is off on Apple SoCs, so probing a serial
+ * port, its clocks and its chain of power domains from the flat tree takes up
+ * to 2 s (T6000). The boot loader names a console in stdout-path only on a
+ * debug boot. When it names none, nobody waits for the port: leave it until
+ * serial_initialize() calls serial_init() again after relocation, with the
+ * cache on.
+ *
+ * The text printed before relocation (banner, model, DRAM) is then lost. Name
+ * a serial port in stdout-path to see it.
+ */
+static bool serial_wait_for_relocation(void)
+{
+	if (!IS_ENABLED(CONFIG_ARCH_APPLE) || (gd->flags & GD_FLG_RELOC) ||
+	    !gd->fdt_blob)
+		return false;
+
+	return !fdtdec_get_chosen_prop(gd->fdt_blob, "stdout-path");
+}
+#endif
+
 /* Called prior to relocation */
 int serial_init(void)
 {
 #if CONFIG_IS_ENABLED(SERIAL_PRESENT)
+	if (serial_wait_for_relocation()) {
+		gd->cur_serial_dev = NULL;
+		return 0;
+	}
+
 	serial_find_console_or_panic();
 	if (gd->cur_serial_dev)
 		gd->flags |= GD_FLG_SERIAL_READY;

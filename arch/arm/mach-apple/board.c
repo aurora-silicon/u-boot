@@ -756,6 +756,116 @@ static const struct mm_region t6030_io_map[] = {
 	}
 };
 
+/* Apple M3 Ultra */
+
+static const struct mm_region t6032_io_map[] = {
+	{
+		/* I/O */
+		.virt = 0x280000000,
+		.phys = 0x280000000,
+		.size = 2UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O */
+		.virt = 0x300000000,
+		.phys = 0x300000000,
+		.size = 3UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* PCIE */
+		.virt = 0x580000000,
+		.phys = 0x580000000,
+		.size = SZ_512M,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* PCIE */
+		.virt = 0x5a0000000,
+		.phys = 0x5a0000000,
+		.size = SZ_512M,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRE) |
+			 PTE_BLOCK_INNER_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* PCIE */
+		.virt = 0x5c0000000,
+		.phys = 0x5c0000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRE) |
+			 PTE_BLOCK_INNER_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O ATC0 */
+		.virt = 0x700000000,
+		.phys = 0x700000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O ATC1 */
+		.virt = 0xb00000000,
+		.phys = 0xb00000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O ATC2 */
+		.virt = 0xf00000000,
+		.phys = 0xf00000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O ATC3 */
+		.virt = 0x1300000000,
+		.phys = 0x1300000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O, second die */
+		.virt = 0x2280000000,
+		.phys = 0x2280000000,
+		.size = 2UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O, second die */
+		.virt = 0x2300000000,
+		.phys = 0x2300000000,
+		.size = 3UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O ATC0, second die */
+		.virt = 0x2700000000,
+		.phys = 0x2700000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* I/O ATC1, second die */
+		.virt = 0x2b00000000,
+		.phys = 0x2b00000000,
+		.size = SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}
+};
+
 /* Apple M4 */
 
 static const struct mm_region t8132_io_map[] = {
@@ -841,9 +951,7 @@ static const struct mm_region t8140_io_map[] = {
 };
 
 /*
- * Apple M4 Pro (T6040; its blocks carry T6041 compatibles), also used for the
- * M5 Max (T6050), whose register blocks, APCIE ECAM and PCIe windows sit at
- * the same addresses (its GPU above 0x23_0000_0000 is left unmapped).  Every register
+ * Apple M4 Pro (T6040; its blocks carry T6041 compatibles).  Every register
  * block in the J616s devicetree below DRAM lies in 0x2_0000_0000 to
  * 0x6_0000_0000, apart from the APCIE ECAM and the PCIe windows.
  */
@@ -871,6 +979,51 @@ static const struct mm_region t6040_io_map[] = {
 		.size = SZ_1G + SZ_512M,
 		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRE) |
 			 PTE_BLOCK_INNER_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}
+};
+
+/*
+ * Apple M5 Max and M5 Ultra (T6050).  The blocks U-Boot uses on die 0 sit
+ * where the M4 Pro's do.  The Ultra's second die repeats them 0x40_0000_0000
+ * higher, among them the power domains and USB controllers of the Mac
+ * Studio's front ports.  Both parts use the same compatible.  The M5 Max has
+ * no devicetree nodes in the second range, so nothing there is accessed.
+ * Blocks above 0x22_0000_0000 on die 0 (GPU, memory controllers), and their
+ * copies on die 1, are left unmapped: U-Boot has no driver that uses them.
+ */
+static const struct mm_region t6050_io_map[] = {
+	{
+		/* I/O */
+		.virt = 0x200000000,
+		.phys = 0x200000000,
+		.size = 16UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* APCIE ECAM (the DT's config reg) */
+		.virt = 0x1cb0000000,
+		.phys = 0x1cb0000000,
+		.size = SZ_256M,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* APCIE endpoint windows (both DT ranges) */
+		.virt = 0xb80000000,
+		.phys = 0xb80000000,
+		.size = SZ_1G + SZ_512M,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRE) |
+			 PTE_BLOCK_INNER_SHARE |
+			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
+	}, {
+		/* Die 1 I/O */
+		.virt = 0x4200000000,
+		.phys = 0x4200000000,
+		.size = 16UL * SZ_1G,
+		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
+			 PTE_BLOCK_NON_SHARE |
 			 PTE_BLOCK_PXN | PTE_BLOCK_UXN
 	}
 };
@@ -905,11 +1058,13 @@ static const struct mm_region t8152_io_map[] = {
 
 /*
  * The MMU map: the SoC's I/O regions from the table above, then every DRAM
- * bank the boot loader describes, then the framebuffer, then a terminator.
+ * bank the boot loader describes, then the framebuffers, then a terminator.
  */
 #define APPLE_MAX_IO_REGIONS	24
+#define APPLE_MAX_FRAMEBUFFERS	4
 static struct mm_region apple_mem_map[APPLE_MAX_IO_REGIONS +
-				       CONFIG_NR_DRAM_BANKS + 2];
+				       CONFIG_NR_DRAM_BANKS +
+				       APPLE_MAX_FRAMEBUFFERS + 1];
 
 struct mm_region *mem_map = apple_mem_map;
 
@@ -997,6 +1152,40 @@ static bool apple_dram_is_path(const void *fdt, int node)
 	       (!name[6] || name[6] == '@');
 }
 
+/*
+ * The framebuffers, found on the same walk for build_mem_map(). The boot loader
+ * describes one for each display it has lit: the first under /chosen, a second
+ * one at the root, because Linux only looks at the first one under /chosen.
+ */
+static struct {
+	int count;
+	struct {
+		phys_addr_t start;
+		phys_size_t size;
+	} fb[APPLE_MAX_FRAMEBUFFERS];
+} apple_fbs __section(".data");
+
+static void apple_fb_add(const void *fdt, int node, int depth)
+{
+	const char *name = fdt_get_name(fdt, node, NULL);
+	phys_addr_t start;
+	phys_size_t size;
+
+	if (!name || strncmp(name, "framebuffer", 11) ||
+	    fdt_node_check_compatible(fdt, node, "simple-framebuffer") ||
+	    !ofnode_is_enabled(offset_to_ofnode(node)) ||
+	    apple_dram_entry(fdt, node, depth, 0, &start, &size) || !size)
+		return;
+	if (apple_fbs.count == APPLE_MAX_FRAMEBUFFERS) {
+		log_err("Apple: more than %d framebuffers\n",
+			APPLE_MAX_FRAMEBUFFERS);
+		return;
+	}
+	apple_fbs.fb[apple_fbs.count].start = start;
+	apple_fbs.fb[apple_fbs.count].size = size;
+	apple_fbs.count++;
+}
+
 int dram_init(void)
 {
 	const void *fdt = gd->fdt_blob;
@@ -1008,11 +1197,13 @@ int dram_init(void)
 	apple_dram.ret = -EINVAL;
 	apple_dram.ranges = 0;
 	apple_dram.banks = 0;
+	apple_fbs.count = 0;
 
 	for (node = fdt_next_node(fdt, -1, &depth); node >= 0 && depth >= 0;
 	     node = fdt_next_node(fdt, node, &depth)) {
 		if (path < 0 && depth == 1 && apple_dram_is_path(fdt, node))
 			path = node;
+		apple_fb_add(fdt, node, depth);
 		if (!apple_dram_is_memory(fdt, node))
 			continue;
 
@@ -1096,10 +1287,7 @@ static void apple_map_region(int slot, phys_addr_t base, phys_size_t size,
 void build_mem_map(void)
 {
 	const struct mm_region *io;
-	ofnode node;
-	fdt_addr_t base;
-	fdt_size_t size;
-	int nio, slot, bank;
+	int nio, slot, bank, i;
 
 	if (of_machine_is_compatible("apple,t8103") ||
 	    of_machine_is_compatible("apple,t8112"))
@@ -1120,14 +1308,17 @@ void build_mem_map(void)
 		 of_machine_is_compatible("apple,t6031") ||
 		 of_machine_is_compatible("apple,t6034"))
 		APPLE_IO_MAP(t6030_io_map);
+	else if (of_machine_is_compatible("apple,t6032"))
+		APPLE_IO_MAP(t6032_io_map);
 	else if (of_machine_is_compatible("apple,t8132"))
 		APPLE_IO_MAP(t8132_io_map);
 	else if (of_machine_is_compatible("apple,t8140"))
 		APPLE_IO_MAP(t8140_io_map);
 	else if (of_machine_is_compatible("apple,t6040") ||
-		 of_machine_is_compatible("apple,t6041") ||
-		 of_machine_is_compatible("apple,t6050"))
+		 of_machine_is_compatible("apple,t6041"))
 		APPLE_IO_MAP(t6040_io_map);
+	else if (of_machine_is_compatible("apple,t6050"))
+		APPLE_IO_MAP(t6050_io_map);
 	else if (of_machine_is_compatible("apple,t8142"))
 		APPLE_IO_MAP(t8142_io_map);
 	else if (of_machine_is_compatible("apple,t8152"))
@@ -1152,18 +1343,13 @@ void build_mem_map(void)
 				 PTE_BLOCK_INNER_SHARE);
 	}
 
-	node = ofnode_path("/chosen/framebuffer");
-	if (!ofnode_valid(node))
-		return;
-
-	base = ofnode_get_addr_size(node, "reg", &size);
-	if (base == FDT_ADDR_T_NONE)
-		return;
-
-	apple_map_region(slot, base, size,
-			 PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) |
-			 PTE_BLOCK_INNER_SHARE |
-			 PTE_BLOCK_PXN | PTE_BLOCK_UXN);
+	/* They are outside the DRAM banks, and the video code draws on any */
+	for (i = 0; i < apple_fbs.count; i++)
+		apple_map_region(slot++, apple_fbs.fb[i].start,
+				 apple_fbs.fb[i].size,
+				 PTE_BLOCK_MEMTYPE(MT_NORMAL_NC) |
+				 PTE_BLOCK_INNER_SHARE |
+				 PTE_BLOCK_PXN | PTE_BLOCK_UXN);
 }
 
 void enable_caches(void)
@@ -1184,21 +1370,26 @@ u64 get_page_table_size(void)
  * loader names in /chosen/aurora,efi-system-partition (falling back to
  * /chosen/asahi,efi-system-partition; LEGACY-ASAHI(2027-02-28)).
  *
- * Another ESP is used only when the named one does not belong to an
- * install: it is not on the disk, U-Boot cannot read it, or it holds
- * neither an EFI boot loader nor vendor firmware (a stub ESP that only
- * carries Stage 2, as on the J616s, where Fedora has its own ESP).  Even
- * then the other ESP must be the only one on the disk with an EFI boot
- * loader, since with two installs side by side U-Boot cannot tell which
- * is ours.  The OS is then told that ESP (see ft_board_setup()), since its
- * firmware and boot files live there.
+ * Several installations can sit side by side on one disk, each with its
+ * own ESP, and U-Boot must never start another installation's boot
+ * loader: that boots the wrong system with this one's handoff.  So when
+ * an ESP is named, U-Boot uses it, or no ESP on that disk.
  *
- * An ESP that holds vendorfw/ belongs to the install that put it there.
- * When it is named it is always used, with or without an EFI boot loader,
- * and the normal boot flow takes over from it.
+ * One layout is the exception: a stub ESP that only carries Stage 2, as
+ * on early J616s installs, where Fedora has its own ESP.  When the named
+ * ESP is readable, belongs to no install (it holds no EFI boot loader, no
+ * vendorfw/ and no aurora/install-ids) and exactly one other ESP on the
+ * disk has an EFI boot loader, that ESP is used and the OS is told (see
+ * ft_board_setup()), since its firmware and boot files live there.  An
+ * ESP that is named but missing or unreadable is never replaced.
+ *
+ * Only when no ESP is named at all (an older boot loader) does U-Boot
+ * pick one itself, and only if exactly one ESP could be meant.
  */
 #define ASAHI_EFI_LOADER	"EFI/BOOT/BOOTAA64.EFI"
 #define ASAHI_VENDORFW		"vendorfw/firmware.cpio"
+/* Written by the Aurora installer to every ESP it creates for an install. */
+#define AURORA_INSTALL_IDS	"aurora/install-ids"
 
 static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
 {
@@ -1267,18 +1458,20 @@ static bool aurora_esp_uuid_on_nvme(const char *uuid)
 
 /* What one disk holds, as seen by asahi_esp_devpart(). */
 struct asahi_esp_scan {
+	bool asked;		/* the boot loader named an ESP */
 	int named;		/* ESP with the named UUID, or 0 */
 	bool named_readable;	/* U-Boot can read its file system */
-	bool named_owned;	/* it holds an EFI boot loader or vendorfw/ */
+	bool named_owned;	/* it holds an EFI loader, vendorfw/ or install IDs */
 	int first;		/* first ESP on the disk, or 0 */
 	int other;		/* first other ESP with an EFI boot loader, or 0 */
 	int others;		/* number of other ESPs with an EFI boot loader */
+	int esps;		/* number of ESPs on the disk */
 };
 
 enum asahi_esp_choice {
 	ASAHI_ESP_NONE,
 	ASAHI_ESP_NAMED,	/* the named ESP, /chosen unchanged */
-	ASAHI_ESP_FIRST,	/* named ESP absent, no single other: the first ESP */
+	ASAHI_ESP_FIRST,	/* none named, the only ESP, no EFI loader anywhere */
 	ASAHI_ESP_OTHER,	/* scan->other, and /chosen is told about it */
 };
 
@@ -1286,11 +1479,18 @@ static enum asahi_esp_choice asahi_esp_choose(const struct asahi_esp_scan *scan)
 {
 	if (scan->named && scan->named_readable && scan->named_owned)
 		return ASAHI_ESP_NAMED;
-	if (scan->others == 1)
+	/* A Stage 2-only stub ESP beside its installation's own ESP. */
+	if (scan->named && scan->named_readable && scan->others == 1)
 		return ASAHI_ESP_OTHER;
+	/* Ours, even if it cannot start: fail on it, not on someone else's. */
 	if (scan->named)
 		return ASAHI_ESP_NAMED;
-	if (scan->first)
+	/* Named but not on this disk: never another installation's ESP. */
+	if (scan->asked)
+		return ASAHI_ESP_NONE;
+	if (scan->others == 1)
+		return ASAHI_ESP_OTHER;
+	if (scan->others == 0 && scan->first && scan->esps == 1)
 		return ASAHI_ESP_FIRST;
 	return ASAHI_ESP_NONE;
 }
@@ -1360,6 +1560,7 @@ static char *asahi_esp_devpart(void)
 			continue;
 
 		memset(&scan, 0, sizeof(scan));
+		scan.asked = uuid != NULL;
 		named_uuid[0] = other_uuid[0] = first_uuid[0] = '\0';
 		for (p = 1; p <= MAX_SEARCH_PARTITIONS; p++) {
 			if (part_get_info(nvme_blk, p, &info) < 0)
@@ -1367,6 +1568,7 @@ static char *asahi_esp_devpart(void)
 			if (!(info.bootable & PART_EFI_SYSTEM_PARTITION))
 				continue;
 
+			scan.esps++;
 			if (!scan.first) {
 				scan.first = p;
 				strlcpy(first_uuid, info.uuid, sizeof(first_uuid));
@@ -1380,7 +1582,8 @@ static char *asahi_esp_devpart(void)
 					fs_close();
 				scan.named_owned =
 					asahi_esp_has(nvme_blk, p, ASAHI_EFI_LOADER) ||
-					asahi_esp_has(nvme_blk, p, ASAHI_VENDORFW);
+					asahi_esp_has(nvme_blk, p, ASAHI_VENDORFW) ||
+					asahi_esp_has(nvme_blk, p, AURORA_INSTALL_IDS);
 				continue;
 			}
 			if (asahi_esp_has(nvme_blk, p, ASAHI_EFI_LOADER)) {
@@ -1418,6 +1621,9 @@ static char *asahi_esp_devpart(void)
 			       scan.others, scan.first);
 			break;
 		case ASAHI_ESP_NONE:
+			if (scan.asked && scan.first)
+				printf("ESP: the named ESP %.36s is not on NVMe disk %d; not using another installation's ESP\n",
+				       uuid, devnum);
 			break;
 		}
 
@@ -1580,33 +1786,68 @@ static void apple_enforced_late_init(void)
 #define lmb_alloc(size, addr) lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE)
 
 /*
- * Aurora Silicon boot flow for J700 (T8140), J713 (T8132), J616s (T6040) and
- * J714c (T6050).
+ * Aurora Silicon boot flow, on every Mac.
  *
  * m1n1 hands U-Boot the Linux devicetree it prepared, with the kernel
  * command line in /chosen/bootargs.  First load the removable-media EFI
- * path from the internal ESP, which selects the installed EFI boot manager.
- * If that fails, boot the kernel and initramfs named by /chosen fallback
- * properties, then try generic bootflow.  Both direct and EFI boot pass
- * m1n1's devicetree (${fdtcontroladdr}).  With no
- * aurora,fallback-initrd, an initramfs m1n1 already loaded is used.
+ * path from this installation's internal ESP (fw_dev_part), which selects
+ * the installed EFI boot manager.  If that fails, boot the kernel and
+ * initramfs named by /chosen fallback properties from the same ESP.  Both
+ * direct and EFI boot pass m1n1's devicetree (${fdtcontroladdr}).  With no
+ * aurora,fallback-initrd, an initramfs m1n1 already loaded is used.  When
+ * nothing starts, say AURORA_UBOOT_BOOT_FAIL and stop: never a generic
+ * bootflow scan, which starts the first boot loader on the disk, another
+ * installation's included.  A USB disk boots only when the user asks for
+ * it at the prompt (run aurora_usb).
  *
- * Nothing here is set if the variable already exists, so a saved
- * uboot.env on the ESP can override any of it.
+ * These strings run in hush: no apostrophes (an unclosed single quote is
+ * a syntax error that runs none of the variable), and a message with a
+ * semicolon goes in double quotes.
+ *
+ * The boot policy is always the built-in one: a uboot.env saved by an
+ * older U-Boot holds that U-Boot's policy, such as an aurora_boot ending in
+ * "bootflow scan -b".  The fallback settings below it can be overridden.
  */
-static const char * const apple_efi_env[][2] = {
+#if CONFIG_BOOTDELAY == -2
+/* No way to stop autoboot, and no prompt after it: the boot command resets. */
+#define AURORA_USB_HINT ""
+#else
+#define AURORA_USB_HINT \
+	"; echo To start from a USB disk instead, type: run aurora_usb"
+#endif
+
+#define AURORA_BOOT_FAIL \
+	"echo \"AURORA_UBOOT_BOOT_FAIL: nothing on the ESP of this installation " \
+	"(${fw_dev_part}) started; other installations are not tried\"; " \
+	"run aurora_rescue"
+
+static const char * const apple_boot_policy_env[][2] = {
 	{ "aurora_boot",
 	  "run aurora_efi; "
 	  "echo AURORA_UBOOT_BOOT: fallback; run aurora_fallback; "
-	  "echo AURORA_UBOOT_BOOT: bootflow; bootflow scan -b; "
-	  "echo AURORA_UBOOT_BOOT_FAIL: no bootable entry; run aurora_rescue" },
+	  AURORA_BOOT_FAIL },
+	/*
+	 * The same under UEFI Secure Boot, without aurora_fallback: bootefi
+	 * checks the loader's signature (LoadImage), booti would check nothing.
+	 */
+	{ "aurora_boot_verified",
+	  "run aurora_efi; "
+	  AURORA_BOOT_FAIL },
 	{ "aurora_efi",
 	  "if test -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI && "
 	  "bootefi ${kernel_addr_r} ${fdtcontroladdr}; fi" },
 	/* Do not restart the HID transport from a failed EFI boot path. */
 	{ "aurora_rescue",
-	  "echo; echo Nothing could be booted. Use the serial console or reset." },
+	  "echo; echo \"This installation could not be started from its own EFI partition, and other installations are not tried.\"; "
+	  "echo \"Turn the Mac off, then hold the power button to choose another startup disk or open Recovery.\""
+	  AURORA_USB_HINT },
+	/* Only on request: the first boot loader on a USB disk. */
+	{ "aurora_usb", "usb start; bootflow scan -b usb" },
+};
+
+/* Nothing here is set if the variable already exists (saved uboot.env). */
+static const char * const apple_efi_env[][2] = {
 	{ "aurora_fallback",
 	  "if test -n \"${aurora_fallback_image}\" -a -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} ${aurora_fallback_image} && "
@@ -1625,6 +1866,16 @@ static const char * const apple_efi_env[][2] = {
 	  "setenv aurora_initrd ${aurora_loader_initrd}; "
 	  "else setenv aurora_initrd -; fi" },
 };
+
+/*
+ * A command that looks for boot loaders on every partition: the generic
+ * bootflow scan, or the distro boot scripts of older environments.  Either
+ * can start another installation's boot loader.
+ */
+static bool apple_cmd_scans_disk(const char *cmd)
+{
+	return strstr(cmd, "bootflow scan") || strstr(cmd, "distro_bootcmd");
+}
 
 /* The initramfs the boot loader placed in memory, as "start:size" */
 static void apple_loader_initrd(ofnode chosen)
@@ -1647,18 +1898,36 @@ static void apple_efi_late_init(void)
 	ofnode chosen;
 	int i;
 
+	for (i = 0; i < ARRAY_SIZE(apple_boot_policy_env); i++)
+		env_set(apple_boot_policy_env[i][0], apple_boot_policy_env[i][1]);
 	for (i = 0; i < ARRAY_SIZE(apple_efi_env); i++) {
 		if (!env_get(apple_efi_env[i][0]))
 			env_set(apple_efi_env[i][0], apple_efi_env[i][1]);
 	}
 
 	/*
-	 * Under UEFI Secure Boot the configured bootcmd stays: aurora_boot
-	 * falls back to booti, which no signature check covers.
+	 * Boot this installation's ESP only. The default bootcmd, a generic
+	 * "bootflow scan -b", starts the EFI boot manager's entries and then the
+	 * first EFI loader on the disk, which can be another installation's:
+	 * with Fedora and Debian side by side on a J616s, Debian's startup disk
+	 * came up in Fedora. Under UEFI Secure Boot aurora_boot_verified leaves
+	 * out the booti fallback, which no signature check covers.
+	 *
+	 * A saved bootcmd that scans the disk (an older U-Boot default) or is
+	 * empty is replaced the same way; any other saved bootcmd is the
+	 * user's own.  With no prompt to stop autoboot there is no prompt
+	 * after a failed boot either: reset.
 	 */
-	if (!IS_ENABLED(CONFIG_EFI_SECURE_BOOT) &&
-	    !strcmp(env_get("bootcmd") ?: "", CONFIG_BOOTCOMMAND))
-		env_set("bootcmd", "run aurora_boot");
+	str = env_get("bootcmd") ?: "";
+	if (!strcmp(str, CONFIG_BOOTCOMMAND) || !*str ||
+	    apple_cmd_scans_disk(str)) {
+		if (!IS_ENABLED(CONFIG_EFI_SECURE_BOOT))
+			env_set("bootcmd", "run aurora_boot");
+		else if (CONFIG_BOOTDELAY == -2)
+			env_set("bootcmd", "run aurora_boot_verified; sleep 10; reset");
+		else
+			env_set("bootcmd", "run aurora_boot_verified");
+	}
 	if (!strcmp(env_get("boot_targets") ?: "", "nvme usb"))
 		env_set("boot_targets", "nvme");
 
@@ -1842,17 +2111,11 @@ int board_late_init(void)
 				 apple_mtp_keyboard_enabled();
 	}
 	/*
-	 * EFI boot policy is independent of keyboard discovery.
-	 * Post-M3 Macs (identified by their post-M4 ANS2 NVMe block) and
-	 * Macs whose MTP helper is kept running for the OS boot their named
-	 * internal ESP via aurora_boot instead of generic bootflow scan.
-	 * J613 (M3 Air) keeps its board check for older devicetrees that
-	 * omit apple,rtkit-keep-running.
+	 * Every Mac boots only its own installation, from the ESP the boot
+	 * loader named: a generic bootflow scan would start the first boot
+	 * loader on the disk, another installation's included.
 	 */
-	if (apple_rtkit_helper_any_keeps_running() ||
-	    apple_nvme_has_post_m4() ||
-	    of_machine_is_compatible("apple,j613"))
-		apple_efi_late_init();
+	apple_efi_late_init();
 
 	apple_typec_late_init(start_keyboard);
 
@@ -1868,8 +2131,7 @@ int board_late_init(void)
 		env_set_hex("ramdisk_addr_r", addr) : 1;
 	status |= !lmb_alloc(KERNEL_COMP_SIZE, &addr) ?
 		env_set_hex("kernel_comp_addr_r", addr) : 1;
-	status |= !lmb_alloc(KERNEL_COMP_SIZE, &addr) ?
-		env_set_hex("kernel_comp_size", addr) : 1;
+	status |= env_set_hex("kernel_comp_size", KERNEL_COMP_SIZE);
 	status |= !lmb_alloc(SZ_4M, &addr) ?
 		env_set_hex("scriptaddr", addr) : 1;
 	status |= !lmb_alloc(SZ_4M, &addr) ?

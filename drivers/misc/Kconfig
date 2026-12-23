@@ -66,6 +66,15 @@ config ALTERA_SYSID
 	  Select this to enable a sysid for Altera devices. Please find
 	  details on the "Embedded Peripherals IP User Guide" of Altera.
 
+config APPLE_SN201202X
+	bool "Apple SN201202x USB Type-C port controller"
+	depends on MISC && SPMI_APPLE
+	help
+	  The port controller behind each USB Type-C port of Apple machines
+	  with a T8152. It supplies the port's partner, and the firmware
+	  before U-Boot hands it over with that supply off. With this driver
+	  the port's USB host turns the supply on when it scans the port.
+
 config ATSHA204A
 	bool "Support for Atmel ATSHA204A module"
 	select BITREVERSE

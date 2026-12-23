@@ -40,6 +40,7 @@
 #endif
 #include <asm/unaligned.h>
 
+#include <u-boot/schedule.h>
 #include <usb.h>
 
 #define USB_BUFSIZ	512
@@ -592,6 +593,13 @@ static int usb_device_list_scan(void)
 			if (ret)
 				goto out;
 		}
+
+		/*
+		 * Polling an xHCI root hub needs no transfer, so nothing in
+		 * this loop yields while its ports are empty. Let the other
+		 * controllers' threads start their scan meanwhile.
+		 */
+		schedule();
 	}
 
 out:

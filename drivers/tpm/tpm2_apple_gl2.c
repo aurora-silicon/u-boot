@@ -139,8 +139,33 @@ int tcg2_platform_get_log(struct udevice *dev, void **addr, u32 *size)
 	struct apple_gl2_tpm_priv *priv;
 	u32 attest_magic, log_len;
 
-	if (!dev || !device_is_compatible(dev, "aurora,gl2-ftpm-v2"))
+	if (!dev)
 		return -ENODEV;
+
+	if (!device_is_compatible(dev, "aurora,gl2-ftpm-v2")) {
+		const __be32 *addr_prop = NULL, *size_prop = NULL;
+		int asize = 0, ssize = 0;
+
+		*addr = NULL;
+		*size = 0;
+		if (!CONFIG_IS_ENABLED(BLOBLIST)) {
+			addr_prop = dev_read_prop(dev, "tpm_event_log_addr", &asize);
+			size_prop = dev_read_prop(dev, "tpm_event_log_size", &ssize);
+		}
+		if (!addr_prop || !size_prop) {
+			addr_prop = dev_read_prop(dev, "linux,sml-base", &asize);
+			size_prop = dev_read_prop(dev, "linux,sml-size", &ssize);
+		}
+		if (addr_prop && size_prop) {
+			u64 a = of_read_number(addr_prop, asize / sizeof(__be32));
+			u64 s = of_read_number(size_prop, ssize / sizeof(__be32));
+
+			*addr = map_physmem(a, s, MAP_NOCACHE);
+			*size = (u32)s;
+			return 0;
+		}
+		return -ENODEV;
+	}
 
 	priv = dev_get_priv(dev);
 	if (!priv || !priv->base)

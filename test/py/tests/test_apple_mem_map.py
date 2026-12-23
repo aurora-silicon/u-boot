@@ -128,6 +128,31 @@ static void check_banks(const char *name, unsigned banks, bool framebuffer)
             assert(covered);
         }
     }
+    if (!strcmp(soc, "apple,t6032")) {
+        /* J575d. Die 0: watchdog, serial, PCIe config space, a rear USB port. Die 1:
+         * PMGR, NVMe with its BAR, mailbox and SART, and both USB ports. */
+        const u64 windows[][2] = {{0x2a02d4000ULL, 0x4000ULL},
+                                  {0x391200000ULL, 0x4000ULL},
+                                  {0x580000000ULL, 0x1000000ULL},
+                                  {0x702280000ULL, 0xff00ULL},
+                                  {0x2292280000ULL, 0xc000ULL},
+                                  {0x2349400000ULL, 0x4000ULL},
+                                  {0x2349408000ULL, 0x4000ULL},
+                                  {0x234dc50000ULL, 0x10000ULL},
+                                  {0x234dcc0000ULL, 0x40000ULL},
+                                  {0x2702280000ULL, 0xff00ULL},
+                                  {0x2702f80000ULL, 0x4000ULL},
+                                  {0x2b02280000ULL, 0xff00ULL},
+                                  {0x2b02f80000ULL, 0x4000ULL}};
+        for (unsigned w = 0; w < sizeof(windows) / sizeof(windows[0]); w++) {
+            bool covered = false;
+            for (unsigned m = 0; m < slot; m++)
+                if (mem_map[m].phys <= windows[w][0] &&
+                    mem_map[m].phys + mem_map[m].size >= windows[w][0] + windows[w][1])
+                    covered = true;
+            assert(covered);
+        }
+    }
     if (!strcmp(soc, "apple,t8152")) {
         /* DockChannel, WDT, ANS mailbox, SART, NVMe and ANS ASC must be mapped. */
         const u64 windows[][2] = {{0x308128000ULL, 0x8000ULL},
@@ -155,7 +180,7 @@ int main(int argc, char **argv)
     binary = tmp_path / 'apple-map'
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', str(c), '-o', str(binary)], check=True)
     for soc in ('apple,t8103', 'apple,t8112', 'apple,t6000', 'apple,t6002', 'apple,t6020',
-                'apple,t6022', 'apple,t8122', 'apple,t6030', 'apple,t6031', 'apple,t8132',
+                'apple,t6022', 'apple,t8122', 'apple,t6030', 'apple,t6031', 'apple,t6032', 'apple,t8132',
                 'apple,t8140', 'apple,t6040', 'apple,t6050', 'apple,t8142', 'apple,t8152'):
         for banks in range(1, 17):
             for fb in (0, 1):

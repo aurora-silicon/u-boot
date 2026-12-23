@@ -10,6 +10,8 @@ def test_apple_dram_maps(tmp_path):
     start = source.index('static const struct mm_region t8103_io_map')
     end = source.index('struct mm_region *mem_map = apple_mem_map;\n')
     maps = source[start:end + len('struct mm_region *mem_map = apple_mem_map;\n')]
+    end = source.index('} apple_fbs __section(".data");\n')
+    maps += source[source.rindex('static struct {', 0, end):end] + '} apple_fbs;\n'
     start = source.index('#define APPLE_IO_MAP(map)')
     build = source[start:source.index('void enable_caches(void)', start)]
     harness = r'''
@@ -20,7 +22,6 @@ def test_apple_dram_maps(tmp_path):
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64, fdt_addr_t, fdt_size_t, phys_addr_t, phys_size_t;
-typedef int ofnode;
 #define CONFIG_NR_DRAM_BANKS 16
 #define SZ_4K 0x1000ULL
 #define SZ_2M 0x200000ULL
@@ -39,32 +40,32 @@ typedef int ofnode;
 #define PTE_BLOCK_UXN (1ULL << 13)
 #define ALIGN_DOWN(x, n) ((x) & ~((n) - 1))
 #define ALIGN(x, n) ALIGN_DOWN((x) + (n) - 1, (n))
-#define FDT_ADDR_T_NONE UINT64_MAX
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
 struct mm_region { u64 virt, phys, size, attrs; };
 static struct { struct { u64 start, size; } bi_dram[CONFIG_NR_DRAM_BANKS]; } board;
 static struct { void *unused; typeof(board) *bd; } global = {.bd = &board}, *gd = &global;
 static const char *soc;
-static bool have_fb;
 static bool of_machine_is_compatible(const char *s)
 { return !strcmp(s, soc); }
-static ofnode ofnode_path(const char *s) { return have_fb; }
-static bool ofnode_valid(ofnode n) { return n; }
-static u64 ofnode_get_addr_size(ofnode n, const char *s, u64 *size)
-{ *size = 0x12345; return 0x800001234; }
 #define panic(...) abort()
 ''' + maps + build + r'''
-static void check_banks(const char *name, unsigned banks, bool framebuffer)
+static void check_banks(const char *name, unsigned banks, unsigned framebuffers)
 {
-    soc = name; have_fb = framebuffer;
+    soc = name;
+    assert(framebuffers <= APPLE_MAX_FRAMEBUFFERS);
+    apple_fbs.count = framebuffers;
+    for (unsigned i = 0; i < framebuffers; i++) {
+        apple_fbs.fb[i].start = 0x800001234ULL + i * 0x1000000ULL;
+        apple_fbs.fb[i].size = 0x12345;
+    }
     memset(&board, 0, sizeof(board));
     for (unsigned i = 0; i < banks; i++) {
         board.bi_dram[i].start = 0x800000000ULL + i * 0x10000000ULL + 0x123;
         board.bi_dram[i].size = 0x100000 + i * 0x1000;
     }
     build_mem_map();
-    /* Every SoC: its I/O regions, then every bank, then the framebuffer. */
+    /* Every SoC: its I/O regions, then every bank, then every framebuffer. */
     unsigned slot = 0;
     while ((mem_map[slot].attrs & 7) == MT_DEVICE_NGNRE ||
            (mem_map[slot].attrs & 7) == MT_DEVICE_NGNRNE)
@@ -78,12 +79,12 @@ static void check_banks(const char *name, unsigned banks, bool framebuffer)
         assert(mem_map[slot + i].size >= board.bi_dram[i].size + 0x123);
         assert((mem_map[slot + i].attrs & 7) == MT_NORMAL);
     }
-    if (framebuffer) {
-        assert(mem_map[slot + banks].phys == 0x800001000);
-        assert(mem_map[slot + banks].size == 0x13000);
-        assert((mem_map[slot + banks].attrs & 7) == MT_NORMAL_NC);
+    for (unsigned i = 0; i < framebuffers; i++) {
+        assert(mem_map[slot + banks + i].phys == 0x800001000ULL + i * 0x1000000ULL);
+        assert(mem_map[slot + banks + i].size == 0x13000);
+        assert((mem_map[slot + banks + i].attrs & 7) == MT_NORMAL_NC);
     }
-    unsigned end = slot + banks + framebuffer;
+    unsigned end = slot + banks + framebuffers;
     assert(!mem_map[end].size && !mem_map[end].attrs);
     if (!strcmp(soc, "apple,t8132")) {
         /* Both split ANS BARs and PCIe ECAM must remain mapped as I/O. */
@@ -183,5 +184,5 @@ int main(int argc, char **argv)
                 'apple,t6022', 'apple,t8122', 'apple,t6030', 'apple,t6031', 'apple,t6032', 'apple,t8132',
                 'apple,t8140', 'apple,t6040', 'apple,t6050', 'apple,t8142', 'apple,t8152'):
         for banks in range(1, 17):
-            for fb in (0, 1):
+            for fb in (0, 1, 2, 4):
                 subprocess.run([str(binary), soc, str(banks), str(fb)], check=True)

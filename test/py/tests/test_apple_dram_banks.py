@@ -10,6 +10,9 @@ sources in this tree against real libfdt and compares them, and counts the
 structure tags each one reads, since the old way walked the tree twice per
 range before relocation with the data cache off.
 
+The same walk collects the framebuffers for build_mem_map(): every enabled
+simple-framebuffer, wherever the boot loader put it.
+
 APPLE_DRAM_DTBS (colon-separated) adds device trees captured from machines.
 """
 import os
@@ -174,6 +177,13 @@ int main(int argc, char **argv)
 	if (!old_init)
 		assert(gd->ram_base == old_base && gd->ram_size == old_size);
 	assert(!memcmp(&board, &old_board, sizeof(board)));
+	for (i = 0; i < apple_fbs.count; i++)
+		printf("fb %#llx %#llx\n", (unsigned long long)apple_fbs.fb[i].start,
+		       (unsigned long long)apple_fbs.fb[i].size);
+	/* A second walk starts over. */
+	i = apple_fbs.count;
+	dram_init();
+	assert(apple_fbs.count == i);
 	return 0;
 }
 '''
@@ -189,6 +199,7 @@ def build(tmp_path):
     board = (repo / 'arch/arm/mach-apple/board.c').read_text()
     apple = board[board.index('/*\n * dram_init() and dram_init_banksize()'):
                   board.index('extern long fw_dtb_pointer;')]
+    apple = re.search(r'#define APPLE_MAX_FRAMEBUFFERS\s+\d+\n', board)[0] + apple
     support = (repo / 'boot/fdt_support.c').read_text()
     translate = support[support.index('#define OF_MAX_ADDR_CELLS'):]
     translate = translate[:translate.index('\n}\n', translate.index(
@@ -241,7 +252,31 @@ def tree(body, na=2, ns=2, filler=400):
             f' {body} thermal-zones {{ }}; }};')
 
 
+def framebuffer(start, size, extra=''):
+    return (f'framebuffer@{start:x} {{ compatible = "simple-framebuffer"; '
+            f'{reg([(start, size)])} {extra} }};')
+
+
+def chosen(body):
+    return f'chosen {{ #address-cells = <2>; #size-cells = <2>; ranges; {body} }};'
+
+
+BANK = memory('memory@800000000', [(0x800000000, 0x200000000)])
+FRAMEBUFFERS = {
+    'fb-chosen': (chosen(framebuffer(0xa00000000, 0x1000)), [(0xa00000000, 0x1000)]),
+    # A J873g with a USB-C monitor next to its HDMI display.
+    'fb-root-and-chosen': (framebuffer(0xb00000000, 0x2000) +
+                           chosen(framebuffer(0xa00000000, 0x1000)),
+                           [(0xb00000000, 0x2000), (0xa00000000, 0x1000)]),
+    'fb-not-usable': (chosen(framebuffer(0xa00000000, 0x1000, 'status = "disabled";') +
+                             framebuffer(0xb00000000, 0) + 'framebuffer { };' +
+                             framebuffer(0xc00000000, 0x3000)), [(0xc00000000, 0x3000)]),
+    'fb-too-many': (chosen(''.join(framebuffer(0xa00000000 + i * 0x10000, 0x1000)
+                                   for i in range(5))),
+                    [(0xa00000000 + i * 0x10000, 0x1000) for i in range(4)]),
+}
 CASES = {
+    **{name: tree(BANK + body) for name, (body, _) in FRAMEBUFFERS.items()},
     'j700': tree(memory('memory@10000000000', J700_RANGES)),
     'one-range': tree(memory('memory@800000000', [(0x800000000, 0x200000000)])),
     'limit': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(16)])),
@@ -275,6 +310,8 @@ def run(binary, dtb):
     stats = dict(zip(first[::2], map(int, first[1::2])))
     banks = [tuple(int(v, 16) for v in line.split()[1:]) for line in out.splitlines()
              if line.startswith('bank ')]
+    stats['framebuffers'] = [tuple(int(v, 16) for v in line.split()[1:])
+                             for line in out.splitlines() if line.startswith('fb ')]
     return stats, banks
 
 
@@ -309,6 +346,9 @@ def test_apple_dram_banks(tmp_path):
     assert results['nested'][1] == [(0x800001000, 0x2000)]
     assert results['nested'][0]['init'] == -22
     assert results['no-memory'][0]['banksize'] == -22
+    for name, (_, found) in FRAMEBUFFERS.items():
+        assert results[name][0]['framebuffers'] == found
+        assert results[name][1] == [(0x800000000, 0x200000000)]
 
 
 def test_apple_dram_banks_captures(tmp_path):

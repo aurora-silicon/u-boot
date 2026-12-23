@@ -98,9 +98,18 @@
 #define  USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
 #define  USB2PHY_SIG_HOST		(7 << 12)
 #define  USB2PHY_SIG_HOST_T8132		GENMASK(6, 4)
+#define USB2PHY_CFG0			0x10
+#define USB2PHY_CFG1			0x14
+#define USB2PHY_CFG2			0x18
 #define USB2PHY_MISCTUNE		0x1c
 #define  USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
 #define  USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
+
+/* USB2 event block (T8152: its own register range) */
+#define USB2EVT_CTL			0x00
+#define  USB2EVT_CTL_EVT_EN		BIT(0)
+#define  USB2EVT_CTL_LOAD_CNT		BIT(3)
+#define USB2EVT_UTMI_CNT		0x20
 
 /*
  * Wait between releasing the USB2 PHY resets and setting USBCTL_RUN on the
@@ -118,6 +127,7 @@ struct apple_atcphy_priv {
 	void __iomem *core;
 	void __iomem *pipehandler;
 	void __iomem *usb2phy;
+	void __iomem *usb2evt;		/* T8152 */
 	void __iomem *usb2phy_reg;
 	fdt_size_t usb2phy_reg_size;
 	bool powered;		/* May be powered; false only after full shutdown */
@@ -451,9 +461,59 @@ static int apple_atcphy_of_xlate(struct phy *phy,
 	return 0;
 }
 
+/*
+ * T8152 Type-C ports: synchronize the eUSB2 PHY with the port's repeater
+ * again, as Linux does after every attach (atcphy_t8152_usb2_reset() in
+ * drivers/phy/apple/atc.c, whose sequence this is). The port controller
+ * resets the repeater when a partner attaches, and the PHY then reports no
+ * partner until it has been through its power-up once more. The rest of the
+ * PHY is left as the firmware before U-Boot set it up.
+ */
+static int apple_atcphy_t8152_usb2_reset(struct phy *phy)
+{
+	struct udevice *rdev = dev_get_parent(phy->dev);
+	struct apple_atcphy_priv *priv = dev_get_priv(rdev);
+	const u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+			     USB2PHY_SIG_VBUSDET_FORCE_EN;
+
+	if (!device_is_compatible(rdev, "apple,t8152-atcphy"))
+		return 0;
+	if (!priv->usb2phy || !priv->usb2evt)
+		return -ENOENT;
+
+	atcphy_usb2_power_off(priv);
+
+	mask32(priv->usb2phy + USB2PHY_SIG, sig_host,
+	       USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN);
+	mask32(priv->usb2phy + USB2PHY_CFG0, 0x3, 0x1);
+	mask32(priv->usb2phy + USB2PHY_CFG1, 0x7f000000, 0x23000000);
+	mask32(priv->usb2phy + USB2PHY_CFG2, 0x703, 0x103);
+	mask32(priv->usb2phy + USB2PHY_SIG, sig_host, sig_host);
+	mdelay(10);
+
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	mdelay(1);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	set32(priv->usb2evt + USB2EVT_CTL,
+	      USB2EVT_CTL_LOAD_CNT | USB2EVT_CTL_EVT_EN);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	clear32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+	clear32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	mdelay(1);
+	if (!readl(priv->usb2evt + USB2EVT_UTMI_CNT))
+		dev_warn(rdev, "eUSB2 PHY reset: no UTMI clock events\n");
+	mdelay(5);
+	mask32(priv->usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_RUN);
+
+	return 0;
+}
+
 static const struct phy_ops apple_atcphy_ops = {
 	.of_xlate = apple_atcphy_of_xlate,
 	.init = apple_atcphy_usb2_init,
+	.reset = apple_atcphy_t8152_usb2_reset,
 };
 
 static struct driver apple_atcphy_driver = {
@@ -545,8 +605,16 @@ static int apple_atcphy_reset_bind(struct udevice *dev)
 
 static int apple_atcphy_reset_probe(struct udevice *dev)
 {
+	struct apple_atcphy_priv *priv = dev_get_priv(dev);
+
 	if (device_is_compatible(dev, "apple,t8140-atcphy"))
 		return apple_atcphy_t8140_probe(dev);
+
+	/* For apple_atcphy_t8152_usb2_reset(); nothing is touched until then. */
+	if (device_is_compatible(dev, "apple,t8152-atcphy")) {
+		priv->usb2phy = dev_read_addr_name_ptr(dev, "usb2phy");
+		priv->usb2evt = dev_read_addr_name_ptr(dev, "usb2evt");
+	}
 
 	return 0;
 }

@@ -7,8 +7,10 @@
  * Author: Ramneek Mehresh<ramneek.mehresh@freescale.com>
  */
 
+#include <apple_sn201202x.h>
 #include <clk.h>
 #include <dm.h>
+#include <dm/device_compat.h>
 #include <generic-phy.h>
 #include <log.h>
 #include <reset.h>
@@ -25,6 +27,8 @@ struct xhci_dwc3_plat {
 	struct clk_bulk clks;
 	struct phy_bulk phys;
 	struct reset_ctl_bulk resets;
+	struct udevice *hpm;	/* T8152: the Type-C port's controller */
+	bool port_powered;	/* T8152: the port's partner has its power */
 };
 
 void dwc3_set_mode(struct dwc3 *dwc3_reg, u32 mode)
@@ -229,6 +233,7 @@ static int xhci_dwc3_remove(struct udevice *dev)
 	int ret;
 
 	ret = xhci_deregister(dev);
+	plat->port_powered = false;
 
 	dwc3_shutdown_phy(dev, &plat->phys);
 
@@ -241,7 +246,6 @@ static int xhci_dwc3_remove(struct udevice *dev)
 
 static const struct udevice_id xhci_dwc3_ids[] = {
 	{ .compatible = "apple,t8103-dwc3" },
-	{ .compatible = "apple,t8152-dwc3" },
 	{ .compatible = "snps,dwc3" },
 	{ }
 };
@@ -253,6 +257,135 @@ U_BOOT_DRIVER(xhci_dwc3) = {
 	.probe = xhci_dwc3_probe,
 	.remove = xhci_dwc3_remove,
 	.ops = &xhci_usb_ops,
+	.priv_auto	= sizeof(struct xhci_ctrl),
+	.plat_auto	= sizeof(struct xhci_dwc3_plat),
+	.flags = DM_FLAG_OS_PREPARE | DM_FLAG_ALLOC_PRIV_DMA,
+};
+
+#if IS_ENABLED(CONFIG_APPLE_SN201202X)
+/*
+ * A T8152 Type-C port: the partner's power comes from the port controller,
+ * which the firmware before U-Boot leaves in its boot power state, where the
+ * partner has none. The host powers the partner when it powers its root port,
+ * which the hub code does as it starts to scan this bus, so the partner starts
+ * with a host that is looking at it, however long the other hosts take.
+ *
+ * The attach resets the port's eUSB2 repeater, after which the PHY reports no
+ * partner until it is reset (apple_atcphy_t8152_usb2_reset()).
+ */
+static void xhci_dwc3_t8152_port_power(struct udevice *dev)
+{
+	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	int ret, i;
+
+	ret = apple_sn201202x_host_power(plat->hpm);
+	if (ret < 0) {
+		dev_warn(dev, "port controller not taken to S0 (%d)\n", ret);
+		return;
+	}
+	if (!ret)
+		return;
+
+	for (i = 0; i < plat->phys.count; i++) {
+		ret = generic_phy_reset(&plat->phys.phys[i]);
+		if (ret)
+			dev_warn(dev, "USB2 PHY not reset (%d)\n", ret);
+	}
+}
+
+static int xhci_dwc3_t8152_control(struct udevice *dev, struct usb_device *udev,
+				   unsigned long pipe, void *buffer, int length,
+				   struct devrequest *setup)
+{
+	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	struct xhci_ctrl *ctrl = dev_get_priv(dev);
+
+	if (plat->hpm && !plat->port_powered &&
+	    usb_pipedevice(pipe) == ctrl->rootdev &&
+	    setup->request == USB_REQ_SET_FEATURE &&
+	    setup->requesttype == (USB_DIR_OUT | USB_RT_PORT) &&
+	    le16_to_cpu(setup->value) == USB_PORT_FEAT_POWER) {
+		plat->port_powered = true;
+		xhci_dwc3_t8152_port_power(dev);
+	}
+
+	return xhci_usb_ops.control(dev, udev, pipe, buffer, length, setup);
+}
+
+/*
+ * The hosts are probed one at a time but scanned in parallel, so the
+ * controller, and the bus it shares with the others, is probed here.
+ */
+static int xhci_dwc3_t8152_probe(struct udevice *dev)
+{
+	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	struct ofnode_phandle_args phy;
+	int ret;
+
+	plat->hpm = NULL;
+	ret = dev_read_phandle_with_args(dev, "phys", "#phy-cells", 0, 0, &phy);
+	if (!ret)
+		ret = apple_sn201202x_get_by_phy(phy.node, &plat->hpm);
+	/* No controller in the device tree: a port behind a fixed hub */
+	if (ret && ret != -ENOENT)
+		dev_warn(dev, "no port controller (%d)\n", ret);
+
+	return xhci_dwc3_probe(dev);
+}
+
+/*
+ * The kernel's port controller driver powers the partner when its own host is
+ * about to run, if it finds the controller in its boot power state.
+ */
+static int xhci_dwc3_t8152_remove(struct udevice *dev)
+{
+	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	int ret, err;
+
+	ret = xhci_dwc3_remove(dev);
+	if (plat->hpm) {
+		err = apple_sn201202x_host_power_off(plat->hpm);
+		if (err)
+			dev_warn(dev, "port controller left in S0 (%d)\n", err);
+	}
+
+	return ret;
+}
+
+static struct dm_usb_ops xhci_dwc3_t8152_ops;
+
+static int xhci_dwc3_t8152_bind(struct udevice *dev)
+{
+	xhci_dwc3_t8152_ops = xhci_usb_ops;
+	xhci_dwc3_t8152_ops.control = xhci_dwc3_t8152_control;
+
+	return 0;
+}
+
+#define XHCI_DWC3_T8152_OPS	(&xhci_dwc3_t8152_ops)
+#define XHCI_DWC3_T8152_BIND	xhci_dwc3_t8152_bind
+#define XHCI_DWC3_T8152_PROBE	xhci_dwc3_t8152_probe
+#define XHCI_DWC3_T8152_REMOVE	xhci_dwc3_t8152_remove
+#else
+#define XHCI_DWC3_T8152_OPS	(&xhci_usb_ops)
+#define XHCI_DWC3_T8152_BIND	NULL
+#define XHCI_DWC3_T8152_PROBE	xhci_dwc3_probe
+#define XHCI_DWC3_T8152_REMOVE	xhci_dwc3_remove
+#endif
+
+static const struct udevice_id xhci_dwc3_t8152_ids[] = {
+	{ .compatible = "apple,t8152-dwc3" },
+	{ }
+};
+
+U_BOOT_DRIVER(xhci_dwc3_t8152) = {
+	.name = "xhci-dwc3-t8152",
+	.id = UCLASS_USB,
+	.of_match = xhci_dwc3_t8152_ids,
+	.bind = XHCI_DWC3_T8152_BIND,
+	.probe = XHCI_DWC3_T8152_PROBE,
+	.remove = XHCI_DWC3_T8152_REMOVE,
+	.ops = XHCI_DWC3_T8152_OPS,
 	.priv_auto	= sizeof(struct xhci_ctrl),
 	.plat_auto	= sizeof(struct xhci_dwc3_plat),
 	.flags = DM_FLAG_OS_PREPARE | DM_FLAG_ALLOC_PRIV_DMA,

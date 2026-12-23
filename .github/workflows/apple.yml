@@ -8,6 +8,32 @@ on:
 permissions:
   contents: read
 jobs:
+  # Every Mac in Linux's device trees needs its chip and its registers, on every
+  # die, in the memory map. Linux runs the same check on its own changes.
+  memory-map:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: aurora-silicon/linux
+          path: linux
+          persist-credentials: false
+          sparse-checkout: |
+            arch/arm64/boot/dts/apple
+            include/dt-bindings
+            include/uapi/linux
+            scripts/dtc
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y device-tree-compiler bison flex python3-pytest
+      - name: Test the map and its check
+        run: python3 -m pytest --noconftest test/py/tests/test_apple_mem_map.py test/py/tests/test_apple_io_map_check.py
+      - name: Check the map against Linux's device trees
+        run: |
+          tools/apple_linux_dtbs.sh linux "$RUNNER_TEMP/linux"
+          python3 tools/apple_io_map_check.py "$RUNNER_TEMP/linux/dtb"
   build:
     runs-on: ubuntu-latest
     steps:

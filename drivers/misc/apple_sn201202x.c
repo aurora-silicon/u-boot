@@ -260,7 +260,7 @@ static int sn201202x_host_power(struct udevice *dev)
 	/* Outside its plain application mode the controller is somebody's debug link. */
 	if (memcmp(mode, "APP ", sizeof(mode))) {
 		sn201202x_mark(dev, MARK_KEPT);
-		return 0;
+		return APPLE_SN201202X_KEPT;
 	}
 	ret = sn201202x_read(dev, TPS_REG_POWER_STATE, &state, 1);
 	if (ret)
@@ -275,7 +275,7 @@ static int sn201202x_host_power(struct udevice *dev)
 		if (priv->woken)
 			return sn201202x_plug(dev);
 		sn201202x_mark(dev, MARK_KEPT);
-		return 0;
+		return APPLE_SN201202X_KEPT;
 	}
 
 	/* From here on it is this driver's to put back, also if the command fails. */
@@ -296,13 +296,13 @@ static int sn201202x_host_power(struct udevice *dev)
 			return ret;
 		if (ret) {
 			sn201202x_mark(dev, MARK_ATTACH);
-			return 1;
+			return APPLE_SN201202X_ATTACHED;
 		}
 		mdelay(TPS_ATTACH_POLL_MS);
 	} while (get_timer(start) < TPS_ATTACH_MS);
 	sn201202x_mark(dev, MARK_EMPTY);
 
-	return 0;
+	return APPLE_SN201202X_EMPTY;
 }
 
 int apple_sn201202x_host_power(struct udevice *dev)

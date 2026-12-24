@@ -298,14 +298,16 @@ U_BOOT_DRIVER(xhci_dwc3) = {
 static void xhci_dwc3_t8152_port_power(struct udevice *dev)
 {
 	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	struct usb_bus_priv *priv = dev_get_uclass_priv(dev);
 	int ret, i;
 
 	ret = apple_sn201202x_host_power(plat->hpm);
+	priv->no_device = ret == APPLE_SN201202X_EMPTY;
 	if (ret < 0) {
 		dev_warn(dev, "port controller not taken to S0 (%d)\n", ret);
 		return;
 	}
-	if (!ret)
+	if (ret != APPLE_SN201202X_ATTACHED)
 		return;
 
 	for (i = 0; i < plat->phys.count; i++) {

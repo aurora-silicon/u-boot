@@ -533,6 +533,45 @@ efi_status_t __maybe_unused efi_var_collect(struct efi_var_file **bufp, loff_t *
 	return EFI_SUCCESS;
 }
 
+/**
+ * efi_var_entries_valid() - check that all variables lie within the file
+ *
+ * The header, the name with its terminating NUL, and the data of each entry
+ * must end at or before buf->length. Padding after the last entry is optional.
+ *
+ * @buf:	variable file, buf->length has been checked
+ *
+ * Return:	true if the entries can be read
+ */
+static bool efi_var_entries_valid(const struct efi_var_file *buf)
+{
+	uintptr_t last = (uintptr_t)buf + buf->length;
+	uintptr_t pos = (uintptr_t)buf->var;
+
+	while (pos < last) {
+		const struct efi_var_entry *var = (void *)pos;
+		size_t left = last - pos;
+		size_t max_chars, name_len;
+
+		if (left < sizeof(*var))
+			return false;
+		left -= sizeof(*var);
+
+		max_chars = left / sizeof(u16);
+		name_len = u16_strnlen(var->name, max_chars);
+		if (name_len == max_chars)
+			return false;
+		left -= (name_len + 1) * sizeof(u16);
+
+		if (var->length > left)
+			return false;
+		pos = ALIGN((uintptr_t)(var->name + name_len + 1) + var->length,
+			    8);
+	}
+
+	return true;
+}
+
 efi_status_t efi_var_restore(struct efi_var_file *buf, bool safe)
 {
 	struct efi_var_entry *var, *last_var;
@@ -543,7 +582,8 @@ efi_status_t efi_var_restore(struct efi_var_file *buf, bool safe)
 	    buf->length > EFI_VAR_BUF_SIZE ||
 	    buf->length < sizeof(struct efi_var_file) ||
 	    buf->crc32 != crc32(0, (u8 *)buf->var,
-				buf->length - sizeof(struct efi_var_file))) {
+				buf->length - sizeof(struct efi_var_file)) ||
+	    !efi_var_entries_valid(buf)) {
 		log_err("Invalid EFI variables file\n");
 		return EFI_INVALID_PARAMETER;
 	}

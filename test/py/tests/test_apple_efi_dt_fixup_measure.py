@@ -13,6 +13,7 @@ lib/efi_loader/efi_dt_fixup.c directly against real libfdt and exercises:
      EFI_AURORA_FDT_ROOM is restored after image_setup_libfdt shrinks to 0).
   6. Unaligned replacement DTB pointer and tight buffer rollback safety.
   7. Audit/off/bad-signature chain state parity and absent-aura fallback.
+  8. Summary properties that are not NUL-terminated strings.
 """
 from pathlib import Path
 import subprocess
@@ -699,6 +700,59 @@ static void test_unaligned_and_audit_and_no_aura(void)
 	free(ctrl);
 }
 
+/* Case 6: only a terminated string is kept and put back */
+static void test_unterminated_summary(void)
+{
+	const char img1[] = "unterminated-summary";
+	char full[64], max[64];
+	struct saved_prop sp;
+	void *fdt;
+	int bs, len;
+
+	reset_measure_state();
+	test_enforcing = true;
+	test_audit = false;
+	memset(full, 'A', sizeof(full));
+	memset(max, 'B', sizeof(max));
+	max[sizeof(max) - 1] = 0;
+
+	fdt = make_base_dtb(0x4000, true, true);
+	bs = record_node(fdt);
+	assert(bs >= 0);
+
+	/* the longest string that fits is saved and restored unchanged */
+	assert(fdt_setprop(fdt, bs, "state", max, sizeof(max)) == 0);
+	memset(&sp, 0xff, sizeof(sp));
+	sp.name = "state";
+	save_prop(fdt, bs, &sp);
+	assert(sp.present);
+	assert(fdt_setprop_string(fdt, bs, "state", "partial") == 0);
+	restore_prop(fdt, bs, &sp);
+	assert_str_prop(fdt, bs, "state", max);
+
+	/* the same length without a NUL is not a string */
+	assert(fdt_setprop(fdt, bs, "state", full, sizeof(full)) == 0);
+	memset(&sp, 0xff, sizeof(sp));
+	sp.name = "state";
+	save_prop(fdt, bs, &sp);
+	if (sp.present) {
+		fprintf(stderr, "FAIL unterminated property saved as a string\n");
+		exit(1);
+	}
+	restore_prop(fdt, bs, &sp);
+	assert(!fdt_getprop(fdt, bs, "state", &len));
+
+	/* and an unterminated "verified" does not make the chain verified */
+	assert(fdt_setprop(fdt, bs, "state", "verified", 8) == 0);
+	efi_install_configuration_table(&efi_guid_fdt, fdt);
+	efi_aurora_measure(img1, sizeof(img1), true);
+	bs = record_node(fdt);
+	assert_uboot_entry(fdt, bs, 2, img1, sizeof(img1), "enforce", "verified");
+	assert_str_prop(fdt, bs, "state", "partial");
+
+	free(fdt);
+}
+
 int main(int argc, char **argv)
 {
 	int which = argc > 1 ? atoi(argv[1]) : 0;
@@ -708,6 +762,7 @@ int main(int argc, char **argv)
 	if (which == 0 || which == 3) test_inplace_buffer_reuse();
 	if (which == 0 || which == 4) test_two_step_and_identical_images();
 	if (which == 0 || which == 5) test_unaligned_and_audit_and_no_aura();
+	if (which == 0 || which == 6) test_unterminated_summary();
 	return 0;
 }
 '''
@@ -743,7 +798,7 @@ def build_harness(tmp_path):
     return binary
 
 
-@pytest.mark.parametrize('case', [1, 2, 3, 4, 5])
+@pytest.mark.parametrize('case', [1, 2, 3, 4, 5, 6])
 def test_efi_dt_fixup_aurora_measure(tmp_path, case):
     binary = build_harness(tmp_path)
     subprocess.run([str(binary), str(case)], check=True)

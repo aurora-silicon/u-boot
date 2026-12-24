@@ -466,7 +466,8 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	fdt_addr_t reg;
 
 	/* This legacy helper cannot survive a stop and restart by the OS. */
-	if (of_machine_is_compatible("apple,t6020"))
+	if (of_machine_is_compatible("apple,t6020") ||
+	    of_machine_is_compatible("apple,t6021"))
 		return -ENODEV;
 	priv->j713 = apple_mtp_kbd_retained(dev);
 	if (priv->j713) {

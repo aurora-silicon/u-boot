@@ -6,6 +6,11 @@
 
 struct udevice;
 
+/* What apple_sn201202x_host_power() knows about the port's partner */
+#define APPLE_SN201202X_EMPTY		0	/* there is none */
+#define APPLE_SN201202X_ATTACHED	1	/* it attached to a port powered here */
+#define APPLE_SN201202X_KEPT		2	/* nothing: the port was left as it is */
+
 /**
  * apple_sn201202x_get_by_phy() - the port controller of a Type-C PHY's port
  * @phy:	the PHY's node
@@ -23,9 +28,8 @@ int apple_sn201202x_get_by_phy(ofnode phy, struct udevice **devp);
  * left as it is. Called again for a controller it took to S0 before, it only
  * tells whether a partner is attached.
  *
- * Return: 1 if a partner attached to a port powered here, 0 if none did or the
- * controller was left as it is, a negative errno if the controller did not
- * answer as expected
+ * Return: one of APPLE_SN201202X_*, or a negative errno if the controller did
+ * not answer as expected
  */
 int apple_sn201202x_host_power(struct udevice *dev);
 

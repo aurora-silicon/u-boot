@@ -23,6 +23,15 @@
 #include <linux/usb/dwc3.h>
 #include <linux/usb/otg.h>
 
+/*
+ * How long the PHYs, and then the core, are held in reset. Linux dropped these
+ * resets for hosts in 2016, f59dcab17629 ("usb: dwc3: core: improve reset
+ * sequence"): xHCI resets the host itself. The T8152 starts four hosts one
+ * after another, and 1 ms is what Linux gives a PIPE reset.
+ */
+#define DWC3_RESET_MS		100
+#define DWC3_RESET_T8152_MS	1
+
 struct xhci_dwc3_plat {
 	struct clk_bulk clks;
 	struct phy_bulk phys;
@@ -38,7 +47,7 @@ void dwc3_set_mode(struct dwc3 *dwc3_reg, u32 mode)
 			DWC3_GCTL_PRTCAPDIR(mode));
 }
 
-static void dwc3_phy_reset(struct dwc3 *dwc3_reg)
+static void dwc3_phy_reset(struct dwc3 *dwc3_reg, unsigned int wait_ms)
 {
 	/* Assert USB3 PHY reset */
 	setbits_le32(&dwc3_reg->g_usb3pipectl[0], DWC3_GUSB3PIPECTL_PHYSOFTRST);
@@ -46,7 +55,7 @@ static void dwc3_phy_reset(struct dwc3 *dwc3_reg)
 	/* Assert USB2 PHY reset */
 	setbits_le32(&dwc3_reg->g_usb2phycfg, DWC3_GUSB2PHYCFG_PHYSOFTRST);
 
-	mdelay(100);
+	mdelay(wait_ms);
 
 	/* Clear USB3 PHY reset */
 	clrbits_le32(&dwc3_reg->g_usb3pipectl[0], DWC3_GUSB3PIPECTL_PHYSOFTRST);
@@ -55,21 +64,27 @@ static void dwc3_phy_reset(struct dwc3 *dwc3_reg)
 	clrbits_le32(&dwc3_reg->g_usb2phycfg, DWC3_GUSB2PHYCFG_PHYSOFTRST);
 }
 
-void dwc3_core_soft_reset(struct dwc3 *dwc3_reg)
+static void dwc3_core_soft_reset_wait(struct dwc3 *dwc3_reg,
+				      unsigned int wait_ms)
 {
 	/* Before Resetting PHY, put Core in Reset */
 	setbits_le32(&dwc3_reg->g_ctl, DWC3_GCTL_CORESOFTRESET);
 
 	/* reset USB3 phy - if required */
-	dwc3_phy_reset(dwc3_reg);
+	dwc3_phy_reset(dwc3_reg, wait_ms);
 
-	mdelay(100);
+	mdelay(wait_ms);
 
 	/* After PHYs are stable we can take Core out of reset state */
 	clrbits_le32(&dwc3_reg->g_ctl, DWC3_GCTL_CORESOFTRESET);
 }
 
-int dwc3_core_init(struct dwc3 *dwc3_reg)
+void dwc3_core_soft_reset(struct dwc3 *dwc3_reg)
+{
+	dwc3_core_soft_reset_wait(dwc3_reg, DWC3_RESET_MS);
+}
+
+static int dwc3_core_init_wait(struct dwc3 *dwc3_reg, unsigned int wait_ms)
 {
 	u32 reg;
 	u32 revision;
@@ -83,7 +98,7 @@ int dwc3_core_init(struct dwc3 *dwc3_reg)
 		return -1;
 	}
 
-	dwc3_core_soft_reset(dwc3_reg);
+	dwc3_core_soft_reset_wait(dwc3_reg, wait_ms);
 
 	dwc3_hwparams1 = readl(&dwc3_reg->g_hwparams1);
 
@@ -110,6 +125,11 @@ int dwc3_core_init(struct dwc3 *dwc3_reg)
 	writel(reg, &dwc3_reg->g_ctl);
 
 	return 0;
+}
+
+int dwc3_core_init(struct dwc3 *dwc3_reg)
+{
+	return dwc3_core_init_wait(dwc3_reg, DWC3_RESET_MS);
 }
 
 void dwc3_set_fladj(struct dwc3 *dwc3_reg, u32 val)
@@ -188,7 +208,9 @@ static int xhci_dwc3_probe(struct udevice *dev)
 
 	dwc3_reg = (struct dwc3 *)((char *)(hccr) + DWC3_REG_OFFSET);
 
-	dwc3_core_init(dwc3_reg);
+	dwc3_core_init_wait(dwc3_reg,
+			    device_is_compatible(dev, "apple,t8152-dwc3") ?
+			    DWC3_RESET_T8152_MS : DWC3_RESET_MS);
 
 	/* Set dwc3 usb2 phy config */
 	reg = readl(&dwc3_reg->g_usb2phycfg[0]);
@@ -276,14 +298,16 @@ U_BOOT_DRIVER(xhci_dwc3) = {
 static void xhci_dwc3_t8152_port_power(struct udevice *dev)
 {
 	struct xhci_dwc3_plat *plat = dev_get_plat(dev);
+	struct usb_bus_priv *priv = dev_get_uclass_priv(dev);
 	int ret, i;
 
 	ret = apple_sn201202x_host_power(plat->hpm);
+	priv->no_device = ret == APPLE_SN201202X_EMPTY;
 	if (ret < 0) {
 		dev_warn(dev, "port controller not taken to S0 (%d)\n", ret);
 		return;
 	}
-	if (!ret)
+	if (ret != APPLE_SN201202X_ATTACHED)
 		return;
 
 	for (i = 0; i < plat->phys.count; i++) {

@@ -70,7 +70,7 @@ def test_a_covered_two_die_mac_passes(tmp_path):
 
 
 def test_a_new_chip_fails(tmp_path):
-    assert 'chip not in build_mem_map()' in run(tmp_path, 'apple,t9999')[2][0]
+    assert 'chip not in apple_soc_io_map()' in run(tmp_path, 'apple,t9999')[2][0]
 
 
 def test_a_second_die_the_map_leaves_out_fails(tmp_path):

@@ -199,6 +199,7 @@ def build(tmp_path):
     board = (repo / 'arch/arm/mach-apple/board.c').read_text()
     apple = board[board.index('/*\n * dram_init() and dram_init_banksize()'):
                   board.index('extern long fw_dtb_pointer;')]
+    apple += 'static void apple_early_map_dram(void) {}\n'
     apple = re.search(r'#define APPLE_MAX_FRAMEBUFFERS\s+\d+\n', board)[0] + apple
     support = (repo / 'boot/fdt_support.c').read_text()
     translate = support[support.index('#define OF_MAX_ADDR_CELLS'):]

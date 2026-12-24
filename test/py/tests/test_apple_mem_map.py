@@ -13,7 +13,7 @@ def test_apple_dram_maps(tmp_path):
     end = source.index('} apple_fbs __section(".data");\n')
     maps += source[source.rindex('static struct {', 0, end):end] + '} apple_fbs;\n'
     start = source.index('#define APPLE_IO_MAP(map)')
-    build = source[start:source.index('void enable_caches(void)', start)]
+    build = source[start:source.index('/*\n * The boot loader hands over with the MMU off', start)]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>

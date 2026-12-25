@@ -69,5 +69,15 @@ static inline bool apple_rtkit_helper_retained(ofnode node) { return false; }
 static inline bool apple_rtkit_helper_keeps_running(ofnode node) { return false; }
 static inline bool apple_rtkit_helper_any_keeps_running(void) { return false; }
 #endif
+/* The SCMMailbox keyboard (T8152), which has no helper node. */
+#if IS_ENABLED(CONFIG_APPLE_MTP_KEYB)
+ofnode apple_mtp_scm_node(void);
+int apple_mtp_scm_start(void);
+/* An error means that the OS must not be started with this device tree. */
+int apple_mtp_scm_fdt_fixup(void *blob);
+#else
+static inline ofnode apple_mtp_scm_node(void) { return ofnode_null(); }
+static inline int apple_mtp_scm_fdt_fixup(void *blob) { return 0; }
+#endif
 /* Describe a helper the OS must adopt while it runs (OS device tree fixup). */
 int apple_rtkit_helper_fdt_fixup(void *blob);

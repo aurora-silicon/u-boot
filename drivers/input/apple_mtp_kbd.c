@@ -805,6 +805,17 @@ static int do_mtpkbd(struct cmd_tbl *cmdtp, int flag, int argc,
 	if (strcmp(argv[1], "start"))
 		return CMD_RET_USAGE;
 
+	if (ofnode_valid(apple_mtp_scm_node())) {
+		ret = apple_mtp_scm_start();
+		if (!ret)
+			ret = mtpkbd_add_stdin();
+		if (ret)
+			printf("mtpkbd: keyboard failed to start (%d)\n", ret);
+		else
+			bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "mtpkbd ready");
+		return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+	}
+
 	ofnode_for_each_compatible_node(helper, "apple,mtp") {
 		if (!ofnode_is_enabled(helper) || !apple_rtkit_helper_allowed(helper))
 			continue;

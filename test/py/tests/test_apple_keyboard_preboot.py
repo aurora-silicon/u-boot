@@ -52,6 +52,9 @@ static int probe_error, mux_error, checks, marks, commands;
 #define apple_mtp_input(n) ((n) + 1)
 #define ofnode_valid(n) ((n) > 0)
 #define ofnode_null() 0
+#define apple_mtp_scm_node() scm_node
+#define apple_mtp_scm_start() scm_error
+static int scm_node, scm_error;
 #define dev_get_priv(d) (&state)
 #define dev_get_uclass_priv(d) (&keyboard)
 static int spi_marks;
@@ -141,6 +144,12 @@ int main(void)
     mux[1] = &serial;
     check(true, "usb start", "usb start", 0);
     mux[1] = &other;
+    check(true, "usb start", "usb start", 0);
+    /* The SCMMailbox keyboard waits for READY itself. */
+    scm_node = 3;
+    check(true, "usb start", "", 1);
+    assert(!checks);
+    scm_error = -ETIMEDOUT;
     check(true, "usb start", "usb start", 0);
 }
 '''

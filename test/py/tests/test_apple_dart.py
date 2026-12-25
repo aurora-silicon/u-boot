@@ -12,7 +12,7 @@ def test_apple_dart_bounds_and_lifetimes(tmp_path):
     production = src[start:end]
 
     harness = r'''
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -20,6 +20,7 @@ def test_apple_dart_bounds_and_lifetimes(tmp_path):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -28,6 +29,7 @@ typedef uint64_t u64;
 typedef uint64_t phys_addr_t;
 typedef uint64_t phys_size_t;
 typedef uint64_t dma_addr_t;
+typedef unsigned long ulong;
 
 #define BIT(nr) (1ULL << (nr))
 #define GENMASK(h, l) (((~0ULL) - (1ULL << (l)) + 1) & (~0ULL >> (63 - (h))))
@@ -59,6 +61,8 @@ struct udevice {
     void *driver;
     const char *compat;
     bool active;
+    bool retain;
+    u32 flags;
 };
 
 struct iommu_ops {
@@ -74,6 +78,34 @@ static bool device_active(struct udevice *dev) { return dev->active; }
 static bool device_is_compatible(struct udevice *dev, const char *compat)
 {
     return dev->compat && strcmp(dev->compat, compat) == 0;
+}
+
+#define DM_FLAG_LEAVE_PD_ON BIT(13)
+static void dev_or_flags(struct udevice *dev, u32 flags) { dev->flags |= flags; }
+static bool dev_read_bool(struct udevice *dev, const char *name)
+{
+    return !strcmp(name, "apple,retain-translation") && dev->retain;
+}
+
+#define APPLE_DART_RETAINED_TABLES 0x8000
+void apple_dart_retained_unmap(struct udevice *dev, u32 sid, phys_addr_t paddr, void *tables);
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, v) (*(volatile typeof(x) *)&(x) = (v))
+#define CONFIG_NR_DRAM_BANKS 2
+#define DECLARE_GLOBAL_DATA_PTR extern int mock_unused
+struct bd_info { struct { phys_addr_t start; phys_size_t size; } bi_dram[CONFIG_NR_DRAM_BANKS]; };
+static struct bd_info mock_bd;
+static struct { struct bd_info *bd; } mock_gd = { &mock_bd }, *gd = &mock_gd;
+static phys_addr_t mapped_page;
+static void mmu_map_region(phys_addr_t start, u64 size, bool emerg)
+{
+    assert(size == SZ_16K && !emerg);
+    mapped_page = start;
+}
+static void invalidate_dcache_range(unsigned long start, unsigned long stop)
+{
+    assert(stop >= start);
 }
 
 #define dev_err(dev, fmt, ...) ((void)(dev))
@@ -619,6 +651,120 @@ static void test_params3_asymmetric_and_bypass_width(void)
     assert(lmb_active == 0 && mock_pt_live == 0);
 }
 
+/* A DART other firmware translates through: one empty root entry is ours to use. */
+static void test_retained(void)
+{
+    struct apple_dart_priv priv = {};
+    struct udevice dev = {
+        .priv = &priv,
+        .driver = &mock_driver_tag,
+        .compat = "apple,t8110-dart",
+        .active = true,
+        .retain = true,
+    };
+    static u32 before[MMIO_SIZE / 4];
+    const phys_addr_t pa = 0x1007f800000ULL + 0x200000;
+    const size_t size = 0x600000;
+    u64 *root, *mid, *leaf, copy[2048];
+    void *tables;
+    u32 tcr = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL;
+
+    reset_mocks();
+    /* Entries hold 42-bit addresses, which a host pointer can exceed. */
+    root = mmap((void *)0x40000000, SZ_16K + APPLE_DART_RETAINED_TABLES,
+                PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(root != MAP_FAILED && !((uintptr_t)root >> 42) && !((uintptr_t)root & (SZ_16K - 1)));
+    tables = (void *)root + SZ_16K;
+    root[0] = 0x1234401;
+    root[17] = 0x5678801;
+    memcpy(copy, root, SZ_16K);
+    mmio_regs[DART_T8110_PARAMS3 / 4] = 0x2a2a0300U;
+    mmio_regs[DART_T8110_PARAMS4 / 4] = 57;
+    for (int sid = 0; sid < 57; sid++) {
+        mmio_regs[(DART_T8110_TCR_BASE + 4 * sid) / 4] = tcr;
+        mmio_regs[(DART_T8110_TTBR_BASE + 4 * sid) / 4] =
+            (((uintptr_t)root >> DART_T8110_TTBR_SHIFT) << DART_T8110_TTBR_ADDR_SHIFT) |
+            DART_T8110_TTBR_VALID;
+    }
+    mmio_regs[(DART_T8110_TCR_BASE + 4 * 6) / 4] = DART_T8110_TCR_TRANSLATE_ENABLE;
+    mmio_regs[(DART_T8110_TCR_BASE + 4 * 7) / 4] = 0;
+    memcpy(before, mmio_regs, sizeof(before));
+
+    /* Neither probe nor ordinary use writes a register or a table. */
+    assert(!apple_dart_probe(&dev));
+    assert(dev.flags & DM_FLAG_LEAVE_PD_ON);
+    assert(apple_dart_ops.map(&dev, (void *)pa, SZ_16K) == IOMMU_DMA_MAPPING_ERROR);
+    apple_dart_ops.unmap(&dev, SZ_16K, SZ_16K);
+    assert(apple_dart_map_identity(&dev, pa, SZ_16K) == -EOPNOTSUPP);
+    assert(!memcmp(before, mmio_regs, sizeof(before)));
+    assert(!memcmp(copy, root, SZ_16K));
+
+    /* A three-level or idle stream, a missing one, and ranges beyond one table. */
+    assert(apple_dart_retained_map(&dev, 6, pa, size, tables) == -EOPNOTSUPP);
+    assert(apple_dart_retained_map(&dev, 7, pa, size, tables) == -EOPNOTSUPP);
+    assert(apple_dart_retained_map(&dev, 57, pa, size, tables) == -EOPNOTSUPP);
+    assert(apple_dart_retained_map(&dev, 4, pa, 0, tables) == -EINVAL);
+    assert(apple_dart_retained_map(&dev, 4, pa + 0x1000, size, tables) == -EINVAL);
+    assert(apple_dart_retained_map(&dev, 4, pa, size + SZ_16K, tables) == -EINVAL);
+    /* The firmware's own entry stays. */
+    root[16] = 0x9999c01;
+    assert(apple_dart_retained_map(&dev, 4, pa, size, tables) == -EBUSY);
+    assert(root[16] == 0x9999c01);
+    root[16] = 0;
+    assert(!mmio_tlb_flushes && !memcmp(copy, root, SZ_16K));
+
+    assert(!apple_dart_retained_map(&dev, 4, pa, size, tables));
+    assert(mapped_page == (uintptr_t)root);
+    assert(mmio_tlb_flushes == 1);
+    assert(FIELD_GET(DART_T8110_TLB_CMD_STREAM, mmio_regs[DART_T8110_TLB_CMD / 4]) == 4);
+    /* Walk it as the hardware does. */
+    mid = (void *)(uintptr_t)((root[pa >> 36] & DART_T8110_PTE_PADDR_MASK) <<
+                              DART_T8110_PTE_PADDR_SHIFT);
+    assert(mid == tables && (root[pa >> 36] & DART_T8110_PTE_VALID));
+    leaf = (void *)(uintptr_t)((mid[(pa >> 25) & 0x7ff] & DART_T8110_PTE_PADDR_MASK) <<
+                               DART_T8110_PTE_PADDR_SHIFT);
+    assert(mid[(pa >> 25) & 0x7ff] & DART_T8110_PTE_VALID);
+    for (u64 a = pa & ~0x1ffffffULL, end = a + 0x2000000; a < end; a += SZ_16K) {
+        u64 pte = leaf[(a >> 14) & 0x7ff];
+
+        if (a < pa || a >= pa + size) {
+            assert(!pte);
+            continue;
+        }
+        assert((pte & DART_T8110_PTE_PADDR_MASK) << DART_T8110_PTE_PADDR_SHIFT == a);
+        /* Whole page, readable, writable, not cached. */
+        assert((pte & ~DART_T8110_PTE_PADDR_MASK) == 0x000fff0000000003ULL);
+    }
+    /* Nothing else moved. */
+    for (int i = 0; i < 2048; i++)
+        assert(i == 16 || root[i] == copy[i]);
+    mmio_regs[DART_T8110_TLB_CMD / 4] = before[DART_T8110_TLB_CMD / 4];
+    assert(!memcmp(before, mmio_regs, sizeof(before)));
+
+    /* Removal for the OS leaves it all in place. */
+    assert(!apple_dart_remove(&dev));
+    assert(!memcmp(before, mmio_regs, sizeof(before)) && root[16]);
+
+    /* Only our own entry is taken back. */
+    apple_dart_retained_unmap(&dev, 4, pa, root);
+    assert(root[16]);
+    apple_dart_retained_unmap(&dev, 4, pa, tables);
+    assert(!memcmp(copy, root, SZ_16K));
+
+    mock_tlb_timeout = true;
+    assert(apple_dart_retained_map(&dev, 4, pa, size, tables) == -ETIMEDOUT);
+    assert(!memcmp(copy, root, SZ_16K));
+    mock_tlb_timeout = false;
+
+    /* A root U-Boot already maps as RAM is not mapped again. */
+    mapped_page = 0;
+    mock_bd.bi_dram[0].start = (uintptr_t)root;
+    mock_bd.bi_dram[0].size = SZ_16K;
+    assert(!apple_dart_retained_map(&dev, 4, pa, size, tables) && !mapped_page);
+    memset(&mock_bd, 0, sizeof(mock_bd));
+    munmap(root, SZ_16K + APPLE_DART_RETAINED_TABLES);
+}
+
 static void test_four_level_iommu_ops_and_rollback(void)
 {
     struct apple_dart_priv priv;
@@ -707,6 +853,7 @@ static void test_four_level_iommu_ops_and_rollback(void)
 
 int main(void)
 {
+    test_retained();
     test_t8110_nsid_validation();
     test_probe_error_cleanup();
     test_map_unmap_bounds();

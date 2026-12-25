@@ -13,8 +13,12 @@
 #include <lmb.h>
 #include <mapmem.h>
 #include <memalign.h>
+#include <asm/global_data.h>
 #include <asm/io.h>
+#include <asm/system.h>
 #include <asm/arch/dart.h>
+
+DECLARE_GLOBAL_DATA_PTR;
 
 #define DART_PARAMS2		0x0004
 #define  DART_PARAMS2_BYPASS_SUPPORT	BIT(0)
@@ -69,6 +73,7 @@
 #define DART_T8110_PTE_PADDR_MASK	GENMASK_ULL(37, 10)
 #define DART_T8110_PTE_PADDR_SHIFT	4
 #define DART_T8110_PTE_VALID		BIT(0)
+#define DART_T8110_PTE_NO_CACHE		BIT(1)
 #define DART_MAX_PT_PAGES		16
 
 #define DART_SID_ENABLE(priv, idx) \
@@ -107,6 +112,12 @@ struct apple_dart_priv {
 	bool ctc_flush;
 	/* Leave bypass or 4-level tables in place at removal: a coprocessor still uses them. */
 	bool retain_bypass;
+	/*
+	 * apple,retain-translation: iBoot left live tables here that running
+	 * firmware depends on. Such a DART is never reset, neither at probe nor
+	 * at removal, and only apple_dart_retained_map() changes its tables.
+	 */
+	bool retained;
 
 	struct lmb io_lmb;
 
@@ -341,6 +352,8 @@ static dma_addr_t apple_dart_map(struct udevice *dev, void *addr, size_t size)
 	size_t i, idx, npages;
 	int ret;
 
+	if (priv->retained)
+		return IOMMU_DMA_MAPPING_ERROR;
 	if (priv->bypass)
 		return (phys_addr_t)addr;
 
@@ -416,7 +429,7 @@ static void apple_dart_unmap(struct udevice *dev, dma_addr_t addr, size_t size)
 	phys_size_t psize, off;
 	size_t i, idx, npages;
 
-	if (priv->bypass || iommu_dma_mapping_error(addr) ||
+	if (priv->retained || priv->bypass || iommu_dma_mapping_error(addr) ||
 	    (!priv->l2 && !(priv->four_level && priv->l0)) || !size)
 		return;
 
@@ -471,6 +484,22 @@ static int apple_dart_probe(struct udevice *dev)
 	priv->base = dev_read_addr_ptr(dev);
 	if (!priv->base)
 		return -EINVAL;
+
+	/* Before any write: other coprocessors translate through this DART. */
+	if (dev_read_bool(dev, "apple,retain-translation")) {
+		if (!device_is_compatible(dev, "apple,t8110-dart"))
+			return -EOPNOTSUPP;
+		params3 = readl(priv->base + DART_T8110_PARAMS3);
+		priv->ias = FIELD_GET(DART_T8110_PARAMS3_VA_WIDTH, params3);
+		priv->oas = FIELD_GET(DART_T8110_PARAMS3_PA_WIDTH, params3);
+		priv->version = params3 & 0xffff;
+		priv->nsid = readl(priv->base + DART_T8110_PARAMS4) &
+			     DART_T8110_PARAMS4_NSID_MASK;
+		priv->retained = true;
+		/* The firmware keeps translating after U-Boot. */
+		dev_or_flags(dev, DM_FLAG_LEAVE_PD_ON);
+		return 0;
+	}
 
 	if (device_is_compatible(dev, "apple,t8110-dart")) {
 		/*
@@ -708,6 +737,9 @@ static int apple_dart_remove(struct udevice *dev)
 	struct apple_dart_priv *priv = dev_get_priv(dev);
 	int sid, i;
 
+	if (priv->retained)
+		return 0;
+
 	/* Bypass leaves no tables behind that would outlive U-Boot. */
 	if (priv->retain_bypass) {
 		io_lmb_teardown(&priv->io_lmb);
@@ -821,6 +853,110 @@ int apple_dart_get_pt_pages(struct udevice *dev, phys_addr_t *pages, int max_pag
 	for (i = 0; i < priv->npt_pages; i++)
 		pages[i] = priv->pt_pages[i];
 	return priv->npt_pages;
+}
+
+/* The four-level root iBoot left for @sid, mapped for the CPU, or NULL. */
+static u64 *apple_dart_retained_root(struct apple_dart_priv *priv, u32 sid)
+{
+	u32 tcr, ttbr;
+	phys_addr_t root;
+	int i;
+
+	if (!priv->retained || sid >= (u32)priv->nsid)
+		return NULL;
+	tcr = readl(priv->base + DART_T8110_TCR_BASE + 4 * sid);
+	ttbr = readl(priv->base + DART_T8110_TTBR_BASE + 4 * sid);
+	if ((tcr & (DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL |
+		    DART_T8110_TCR_BYPASS_DART)) !=
+	    (DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL) ||
+	    !(ttbr & DART_T8110_TTBR_VALID))
+		return NULL;
+
+	root = (phys_addr_t)(ttbr >> DART_T8110_TTBR_ADDR_SHIFT) << DART_T8110_TTBR_SHIFT;
+	for (i = 0; i < CONFIG_NR_DRAM_BANKS && gd->bd->bi_dram[i].size; i++)
+		if (root >= gd->bd->bi_dram[i].start &&
+		    root - gd->bd->bi_dram[i].start < gd->bd->bi_dram[i].size)
+			return (u64 *)root;
+
+	/* iBoot keeps its tables out of the RAM it describes: not mapped yet. */
+	mmu_map_region(root, DART_PAGE_SIZE, false);
+	return (u64 *)root;
+}
+
+static int apple_dart_retained_flush(struct apple_dart_priv *priv, u32 sid)
+{
+	u32 val, cmd = FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID) |
+		       FIELD_PREP(DART_T8110_TLB_CMD_STREAM, sid);
+
+	if (priv->version >= 0x0202)
+		cmd |= DART_T8110_TLB_CMD_V2;
+	dsb();
+	writel(cmd, priv->base + DART_T8110_TLB_CMD);
+	return readl_poll_timeout(priv->base + DART_T8110_TLB_CMD, val,
+				  !(val & DART_T8110_TLB_CMD_BUSY),
+				  DART_TLB_FLUSH_TIMEOUT_US);
+}
+
+int apple_dart_retained_map(struct udevice *dev, u32 sid, phys_addr_t paddr,
+			    size_t size, void *tables)
+{
+	struct apple_dart_priv *priv;
+	u64 *root, *mid = tables, *leaf = tables + DART_PAGE_SIZE;
+	size_t slot = (paddr >> 36) & 0x7ff;
+	phys_addr_t pa;
+	int ret;
+
+	if (!dev || dev->driver != DM_DRIVER_GET(apple_dart) || !device_active(dev))
+		return -ENODEV;
+	priv = dev_get_priv(dev);
+	/* One leaf table: the range must not cross what it covers, 32 MiB. */
+	if (!size || ((paddr | size | (ulong)tables) & DART_PAGE_MASK) ||
+	    (paddr >> 25) != ((paddr + size - 1) >> 25) ||
+	    priv->ias > 47 || ((paddr + size - 1) >> min(priv->ias, priv->oas)))
+		return -EINVAL;
+	root = apple_dart_retained_root(priv, sid);
+	if (!root)
+		return -EOPNOTSUPP;
+	invalidate_dcache_range((ulong)root, (ulong)root + DART_PAGE_SIZE);
+	/* Never replace a translation of the firmware's own. */
+	if (READ_ONCE(root[slot]))
+		return -EBUSY;
+
+	memset(tables, 0, APPLE_DART_RETAINED_TABLES);
+	for (pa = paddr; pa < paddr + size; pa += DART_PAGE_SIZE)
+		leaf[(pa >> 14) & 0x7ff] =
+			((pa >> DART_T8110_PTE_PADDR_SHIFT) & DART_T8110_PTE_PADDR_MASK) |
+			DART_L2_VALID | DART_T8110_PTE_NO_CACHE |
+			DART_L2_START(0LL) | DART_L2_END(~0LL);
+	mid[(paddr >> 25) & 0x7ff] =
+		(((u64)leaf >> DART_T8110_PTE_PADDR_SHIFT) & DART_T8110_PTE_PADDR_MASK) |
+		DART_T8110_PTE_VALID;
+	flush_dcache_range((ulong)tables, (ulong)tables + APPLE_DART_RETAINED_TABLES);
+	dsb();
+	WRITE_ONCE(root[slot], (((u64)mid >> DART_T8110_PTE_PADDR_SHIFT) &
+				DART_T8110_PTE_PADDR_MASK) | DART_T8110_PTE_VALID);
+	flush_dcache_range((ulong)&root[slot & ~7], (ulong)&root[(slot & ~7) + 8]);
+	ret = apple_dart_retained_flush(priv, sid);
+	if (ret)
+		apple_dart_retained_unmap(dev, sid, paddr, tables);
+	return ret;
+}
+
+void apple_dart_retained_unmap(struct udevice *dev, u32 sid, phys_addr_t paddr,
+			       void *tables)
+{
+	struct apple_dart_priv *priv = dev_get_priv(dev);
+	u64 *root = apple_dart_retained_root(priv, sid);
+	size_t slot = (paddr >> 36) & 0x7ff;
+
+	/* Only our own entry. */
+	if (!root || ((root[slot] & DART_T8110_PTE_PADDR_MASK) <<
+		      DART_T8110_PTE_PADDR_SHIFT) != (ulong)tables)
+		return;
+	WRITE_ONCE(root[slot], 0);
+	flush_dcache_range((ulong)&root[slot & ~7], (ulong)&root[(slot & ~7) + 8]);
+	if (apple_dart_retained_flush(priv, sid))
+		dev_err(dev, "stream %u: TLB flush timed out\n", sid);
 }
 
 static const struct udevice_id apple_dart_ids[] = {

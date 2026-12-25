@@ -173,6 +173,8 @@ static int term_read_reply(int *n, int num, char end_char)
 	return 0;
 }
 
+static void efi_cout_sync_state(void);
+
 /**
  * efi_cout_output_string() - write Unicode string to console
  *
@@ -213,6 +215,7 @@ static efi_status_t EFIAPI efi_cout_output_string(
 		for (p = string; *p; ++p) {
 			if (*p > ' ') {
 				vidconsole_quiet_boot_end(false);
+				efi_cout_sync_state();
 				break;
 			}
 		}
@@ -471,6 +474,35 @@ static const struct {
 	{ 33, 43 },     /* 6: brown, map to yellow as EDK2 does*/
 	{ 37, 47 },     /* 7: light gray, map to white */
 };
+
+/**
+ * efi_cout_sync_state() - replay EFI console state after leaving quiet boot
+ *
+ * While CONFIG_VIDEO_QUIET_BOOT suppresses video output, SetAttribute(),
+ * SetCursorPosition(), and EnableCursor() update efi_con_mode and write ANSI
+ * escapes that vidconsole drops. Ending quiet boot also clears and resets the
+ * video console to (0, 0) with default attributes. Replay the current EFI
+ * attribute, cursor position, and cursor visibility before printing the first
+ * visible text so the first menu entry lands at the expected coordinates and
+ * colors (e.g. systemd-boot).
+ */
+static void efi_cout_sync_state(void)
+{
+	unsigned long attribute = efi_con_mode.attribute;
+
+	if (attribute) {
+		unsigned int bold = EFI_ATTR_BOLD(attribute);
+		unsigned int fg = EFI_ATTR_FG(attribute);
+		unsigned int bg = EFI_ATTR_BG(attribute);
+
+		printf(ESC "[%u;%u;%um", bold, color[fg].fg, color[bg].bg);
+	} else {
+		printf(ESC "[0;37;40m");
+	}
+	printf(ESC "[%d;%dH", (int)efi_con_mode.cursor_row + 1,
+	       (int)efi_con_mode.cursor_column + 1);
+	printf(ESC "[?25%c", efi_con_mode.cursor_visible ? 'h' : 'l');
+}
 
 /**
  * efi_cout_set_attribute() - set fore- and background color

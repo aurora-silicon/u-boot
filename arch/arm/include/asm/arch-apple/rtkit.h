@@ -21,6 +21,9 @@ typedef int (*apple_rtkit_shmem_setup)(void *cookie,
 typedef void (*apple_rtkit_shmem_destroy)(void *cookie,
 					  struct apple_rtkit_buffer *buf);
 
+/* A message on the application endpoint, from within apple_rtkit_poll(). */
+typedef void (*apple_rtkit_app_rx)(void *cookie, u64 message);
+
 #include <dm/ofnode.h>
 
 struct apple_rtkit;
@@ -36,6 +39,14 @@ int apple_rtkit_boot(struct apple_rtkit *rtk);
 int apple_rtkit_boot_retained_mtp(struct apple_rtkit *rtk);
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate);
 int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout);
+/*
+ * Take the messages of one application endpoint. Set it before boot: the
+ * session then also echoes OSLog counters, as an OS that inherits it expects.
+ * Start the endpoint after boot.
+ */
+void apple_rtkit_set_app(struct apple_rtkit *rtk, int endpoint, apple_rtkit_app_rx rx);
+int apple_rtkit_start_app(struct apple_rtkit *rtk);
+int apple_rtkit_send_app(struct apple_rtkit *rtk, u64 message);
 int apple_rtkit_shutdown(struct apple_rtkit *rtk, int pwrstate);
 
 int apple_rtkit_helper_poll(struct udevice *dev, ulong timeout);

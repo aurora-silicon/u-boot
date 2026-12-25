@@ -58,6 +58,7 @@ struct apple_rtkit_buffer {
 
 typedef int (*apple_rtkit_shmem_setup)(void *cookie,
 				       struct apple_rtkit_buffer *buf);
+typedef void (*apple_rtkit_app_rx)(void *cookie, u64 message);
 typedef void (*apple_rtkit_shmem_destroy)(void *cookie,
 					  struct apple_rtkit_buffer *buf);
 
@@ -334,8 +335,48 @@ static void test_free_null(void)
 	apple_rtkit_free(NULL);
 }
 
+static u64 app_seen;
+static void app_rx(void *cookie, u64 message)
+{
+	assert(cookie == &app_seen);
+	app_seen = message;
+}
+
+static void test_app_endpoint(void)
+{
+	struct mbox_chan chan = { 0 };
+	struct apple_rtkit *rtk = apple_rtkit_init(&chan, &app_seen, NULL, NULL);
+	const u64 log = FIELD_PREP(APPLE_RTKIT_OSLOG_TYPE, APPLE_RTKIT_OSLOG_LOG) | 7;
+
+	/* Without a client: refused, and the OSLog counter is dropped as before. */
+	reset_mbox();
+	push_rx(1, 0x20);
+	push_rx(log, APPLE_RTKIT_EP_OSLOG);
+	assert(apple_rtkit_poll(rtk, 0) == -EINVAL);
+	assert(!apple_rtkit_poll(rtk, 0) && !tx_count);
+
+	apple_rtkit_set_app(rtk, 0x20, app_rx);
+	reset_mbox();
+	assert(!apple_rtkit_start_app(rtk));
+	assert(tx_count == 1 && tx_log[0].msg1 == APPLE_RTKIT_EP_MGMT);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_TYPE, tx_log[0].msg0) == APPLE_RTKIT_MGMT_STARTEP);
+	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[0].msg0) == 0x20);
+	assert(!apple_rtkit_send_app(rtk, 0xfd));
+	assert(tx_log[1].msg0 == 0xfd && tx_log[1].msg1 == 0x20);
+
+	push_rx(0xfe, 0x20);
+	push_rx(log, APPLE_RTKIT_EP_OSLOG);
+	push_rx(1, 0x21);
+	assert(!apple_rtkit_poll(rtk, 0) && app_seen == 0xfe);
+	assert(!apple_rtkit_poll(rtk, 0) && tx_count == 3);
+	assert(tx_log[2].msg0 == log && tx_log[2].msg1 == APPLE_RTKIT_EP_OSLOG);
+	assert(apple_rtkit_poll(rtk, 0) == -EINVAL);
+	apple_rtkit_free(rtk);
+}
+
 int main(void)
 {
+	test_app_endpoint();
 	test_valid_boot();
 	test_retained_power_order();
 	test_epmap_overflow_and_duplicate_base();

@@ -5,7 +5,7 @@ Check that U-Boot can run on every Mac in a set of device trees.
 
 usage: apple_io_map_check.py [--u-boot DIR] [--json] DTB-OR-DIR...
 
-U-Boot stops with "Unsupported SoC" on a chip that build_mem_map() doesn't
+U-Boot stops with "Unsupported SoC" on a chip that apple_soc_io_map() doesn't
 list, and resets when a driver touches a register that the chip's map leaves
 out. For each device tree this collects the enabled devices that a U-Boot
 driver binds to, everything they refer to (power domains, DARTs, PHYs,
@@ -28,7 +28,7 @@ import struct
 import sys
 
 # iPhones, iPads and other devices that U-Boot isn't built for. A chip that is
-# neither here nor in build_mem_map() is an error.
+# neither here nor in apple_soc_io_map() is an error.
 NOT_MACS = {'apple,' + c for c in (
     's5l8960x', 't7000', 't7001', 's8000', 's8001', 's8003',
     't8010', 't8011', 't8012', 't8015')}
@@ -209,9 +209,9 @@ def chip_maps(source):
                 total += int(m[1], 16) if m[1] else \
                     int(m[2] or 1) * int(m[3]) << {'K': 10, 'M': 20, 'G': 30}[m[4]]
             tables[name].append((int(phys, 16), int(phys, 16) + total))
-    if 'void build_mem_map(void)' not in source:
-        raise Bad('no build_mem_map()')
-    code = source.split('void build_mem_map(void)')[1].split('panic(')[0]
+    if ' *apple_soc_io_map(int *nio)' not in source:
+        raise Bad('no apple_soc_io_map()')
+    code = source.split(' *apple_soc_io_map(int *nio)')[1].split('return NULL;')[0]
     chips, pending = {}, []
     for chip, table in re.findall(r'is_compatible\("([^"]+)"\)|APPLE_IO_MAP\((\w+)\)', code):
         if chip:
@@ -220,7 +220,7 @@ def chip_maps(source):
             chips.update((c, tables[table]) for c in pending)
             pending = []
     if not chips or pending:
-        raise Bad('chip list in build_mem_map() not understood')
+        raise Bad('chip list in apple_soc_io_map() not understood')
     return chips
 
 
@@ -293,7 +293,7 @@ def check(blob, chips, drivers):
         return None
     chip = next((c for c in names if c in chips), None)
     if not chip:
-        return names[0], 0, ['chip not in build_mem_map(): ' + ' '.join(names)]
+        return names[0], 0, ['chip not in apple_soc_io_map(): ' + ' '.join(names)]
     used, count, problems = devices(nodes, drivers, names[0]), 0, []
     if names[0] not in NO_DISK and not any(is_disk(n) for n in used):
         problems.append('no disk that U-Boot has a driver for')

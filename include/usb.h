@@ -652,11 +652,15 @@ struct usb_dev_plat {
  *		so this will be false.
  * @companion:  True if this is a companion controller to another USB
  *		controller
+ * @no_device:	True if the controller knows, once its root hub's ports have
+ *		power, that nothing is attached to them. The hub code then does
+ *		not wait for a device to connect.
  */
 struct usb_bus_priv {
 	int next_addr;
 	bool desc_before_addr;
 	bool companion;
+	bool no_device;
 };
 
 /**

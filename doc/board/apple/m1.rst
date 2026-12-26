@@ -350,6 +350,12 @@ a verified path:
   ``apple_secboot.config`` builds, and ``tools/aurora_uefi_seed.py`` checks
   an image. With no platform key in the seed, U-Boot refuses and resets.
 
+Under enforcement U-Boot leaves any existing ``ubootefi.var`` file untouched.
+A call to ``SetVariable()`` can succeed in memory even for a non-volatile
+variable. The file backend skips the write to the ESP, so the change is
+lost at restart. A later boot without enforcement can read the old file
+again.
+
 Without an enforcing stage the default build boots as before; with keys in
 its seed it audits (records each verdict and starts the image).
 

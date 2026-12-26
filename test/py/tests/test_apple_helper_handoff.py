@@ -651,7 +651,23 @@ int main(void) {
     assert(!apple_rtkit_helper_allowed(2));
     disabled = false;
     halted = true;
+    /* Legacy, keep-running, and no-STM helpers stay untouched when halted. */
     assert(!apple_rtkit_helper_allowed(2));
+    assert(!apple_rtkit_helper_allowed(5));
+    keep = true;
+    assert(!apple_rtkit_helper_allowed(5));
+    keep = false;
+    sid = 0;
+    assert(!apple_rtkit_helper_allowed(3));
+    assert(!apple_rtkit_helper_allowed(6));
+    /* Retained MTP helpers (e.g. J604, J715) hand the first epoch over live. */
+    assert(apple_rtkit_helper_allowed(5));
+    enabled = false;
+    assert(!apple_rtkit_helper_allowed(5));
+    enabled = true;
+    missing = true;
+    assert(!apple_rtkit_helper_allowed(5));
+    missing = false;
     return 0;
 }
 '''

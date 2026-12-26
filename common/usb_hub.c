@@ -205,6 +205,20 @@ static void usb_hub_power_on(struct usb_hub_device *hub)
 #endif
 	debug("pgood_delay=%dms\n", pgood_delay);
 
+#if CONFIG_IS_ENABLED(DM_USB)
+	if (usb_hub_is_root_hub(dev->dev)) {
+		struct usb_bus_priv *priv;
+
+		priv = dev_get_uclass_priv(usb_get_bus(dev->dev));
+		if (priv->no_device) {
+			/* Look at each port once */
+			hub->query_delay = get_timer(0);
+			hub->connect_timeout = hub->query_delay;
+			return;
+		}
+	}
+#endif
+
 	/*
 	 * Do a minimum delay of the larger value of 100ms or pgood_delay
 	 * so that the power can stablize before the devices are queried

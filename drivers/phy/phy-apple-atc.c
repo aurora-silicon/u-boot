@@ -124,6 +124,7 @@
 
 struct apple_atcphy_priv {
 	bool usb2_only;		/* A18 Pro: USB2 through a fixed hub */
+	bool direct_usb2;	/* Direct Type-C: stopped-PHY USB2 host latch */
 	void __iomem *core;
 	void __iomem *pipehandler;
 	void __iomem *usb2phy;
@@ -535,7 +536,7 @@ static int apple_atcphy_rst_assert(struct reset_ctl *reset_ctl)
 {
 	struct apple_atcphy_priv *priv = dev_get_priv(reset_ctl->dev);
 
-	if (!priv->usb2_only)
+	if (!priv->usb2_only && !priv->direct_usb2)
 		return 0;
 
 	atcphy_dwc3_reset_assert(priv);
@@ -547,9 +548,31 @@ static int apple_atcphy_rst_assert(struct reset_ctl *reset_ctl)
 static int apple_atcphy_rst_deassert(struct reset_ctl *reset_ctl)
 {
 	struct apple_atcphy_priv *priv = dev_get_priv(reset_ctl->dev);
+	int ret;
 
-	if (priv->usb2_only)
+	if (priv->usb2_only) {
 		atcphy_dwc3_reset_deassert(priv);
+		return 0;
+	}
+
+	if (!priv->direct_usb2)
+		return 0;
+
+	/*
+	 * Stage 2 (aura/m1n1) brings up USB2PHY without USB2PHY_SIG_HOST
+	 * (device mode) and leaves the PHY running. Stop DWC3 and isolate
+	 * USB2 without touching SuperSpeed common power or DP lane routing,
+	 * latch USB2PHY_SIG_HOST while stopped, restart USB2, and release
+	 * DWC3.
+	 */
+	atcphy_dwc3_reset_assert(priv);
+	atcphy_usb2_power_off(priv);
+	atcphy_setup_pipehandler_dummy(priv);
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+	ret = atcphy_usb2_power_on(reset_ctl->dev);
+	if (ret)
+		return ret;
+	atcphy_dwc3_reset_deassert(priv);
 
 	return 0;
 }
@@ -606,6 +629,7 @@ static int apple_atcphy_reset_bind(struct udevice *dev)
 static int apple_atcphy_reset_probe(struct udevice *dev)
 {
 	struct apple_atcphy_priv *priv = dev_get_priv(dev);
+	fdt_size_t pipe_size, usb2_size;
 
 	if (device_is_compatible(dev, "apple,t8140-atcphy"))
 		return apple_atcphy_t8140_probe(dev);
@@ -614,7 +638,31 @@ static int apple_atcphy_reset_probe(struct udevice *dev)
 	if (device_is_compatible(dev, "apple,t8152-atcphy")) {
 		priv->usb2phy = dev_read_addr_name_ptr(dev, "usb2phy");
 		priv->usb2evt = dev_read_addr_name_ptr(dev, "usb2evt");
+		return 0;
 	}
+
+	/*
+	 * Direct Type-C ports on T8103-generation PHYs (T8103/T8112/T6000/T6020):
+	 * map only the USB2 and pipehandler banks; leave hardware untouched
+	 * until xhci-dwc3 requests a host start via reset_deassert().
+	 * T8122-generation PHYs need ATCPHY_EVT_USB2_CTL in core and are left
+	 * out of this path.
+	 */
+	if (!device_is_compatible(dev, "apple,t8103-atcphy") &&
+	    !device_is_compatible(dev, "apple,t6000-atcphy"))
+		return 0;
+
+	priv->pipehandler = dev_read_addr_size_name_ptr(dev, "pipehandler",
+							&pipe_size);
+	priv->usb2phy = dev_read_addr_size_name_ptr(dev, "usb2phy",
+						    &usb2_size);
+	if (priv->pipehandler &&
+	    IS_ALIGNED((uintptr_t)priv->pipehandler, sizeof(u32)) &&
+	    pipe_size >= PIPEHANDLER_NONSELECTED_OVERRIDE + sizeof(u32) &&
+	    priv->usb2phy &&
+	    IS_ALIGNED((uintptr_t)priv->usb2phy, sizeof(u32)) &&
+	    usb2_size >= USB2PHY_MISCTUNE + sizeof(u32))
+		priv->direct_usb2 = true;
 
 	return 0;
 }

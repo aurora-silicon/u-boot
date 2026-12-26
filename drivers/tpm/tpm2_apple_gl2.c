@@ -126,8 +126,10 @@ static int apple_gl2_tpm_xfer(struct udevice *dev, const u8 *sendbuf,
 		return rc < 0 ? (int)rc : -EIO;
 
 	resp_len = get_unaligned_be32(mbox->resp_buf + 2);
-	if (resp_len < 10 || resp_len > (size_t)rc || resp_len > *recv_len)
+	if (resp_len < 10 || resp_len > (size_t)rc)
 		return -EIO;
+	if (resp_len > *recv_len)
+		return -ENOSPC;
 
 	memcpy(recvbuf, mbox->resp_buf, resp_len);
 	*recv_len = resp_len;
@@ -205,7 +207,7 @@ static int apple_gl2_tpm_probe(struct udevice *dev)
 
 	magic = readl((void *)((uintptr_t)base + GL2_FTPM_RO_OFF + GL2_RO_OFF_MAGIC));
 	version = readl((void *)((uintptr_t)base + GL2_FTPM_RO_OFF + GL2_RO_OFF_VERSION));
-	if (magic != GL2_FTPM_RO_MAGIC || version < GL2_FTPM_ABI_VERSION)
+	if (magic != GL2_FTPM_RO_MAGIC || version != GL2_FTPM_ABI_VERSION)
 		return -ENODEV;
 
 	priv->base = (uintptr_t)base;

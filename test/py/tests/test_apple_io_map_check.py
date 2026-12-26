@@ -130,6 +130,18 @@ def test_a_mac_without_a_disk_fails(tmp_path):
     assert problems == ['no disk that U-Boot has a driver for']
 
 
+@pytest.mark.parametrize('missing', [True, False], ids=['absent', 'unsupported'])
+def test_j833ct_requires_a_supported_disk(tmp_path, missing):
+    def edit(source):
+        source = source.replace('apple,j000', 'apple,j833ct')
+        if missing:
+            return source + '/delete-node/ &{/soc@200000000/nvme@393cc0000};'
+        return source.replace('nvme-ans2', 'nvme-new')
+
+    problems = run(tmp_path, 'apple,t6022', edit=edit)[2]
+    assert problems == ['no disk that U-Boot has a driver for']
+
+
 def test_an_iphone_is_left_out(tmp_path):
     assert run(tmp_path, 'apple,t8010') is None
 

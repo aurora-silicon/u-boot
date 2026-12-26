@@ -44,9 +44,6 @@ KNOWN_GAPS = {
 PROVIDERS = {'CLK', 'GPIO', 'I2C', 'IOMMU', 'MAILBOX', 'PHY',
              'PINCTRL', 'POWER_DOMAIN', 'RESET', 'SIMPLE_BUS', 'SPI', 'SYSCON'}
 
-# Boards whose device tree has no internal disk yet.
-NO_DISK = {'apple,j833ct'}
-
 # Chips whose disk has placeholder addresses that the loader fills in. The real
 # ones are checked in test/py/tests/test_apple_mem_map.py.
 DISK_FROM_LOADER = {'apple,t8132'}
@@ -295,7 +292,7 @@ def check(blob, chips, drivers):
     if not chip:
         return names[0], 0, ['chip not in apple_soc_io_map(): ' + ' '.join(names)]
     used, count, problems = devices(nodes, drivers, names[0]), 0, []
-    if names[0] not in NO_DISK and not any(is_disk(n) for n in used):
+    if not any(is_disk(n) for n in used):
         problems.append('no disk that U-Boot has a driver for')
     for node, user in used.items():
         if chip in DISK_FROM_LOADER and is_disk(user) and not node.enabled():

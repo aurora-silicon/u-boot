@@ -34,6 +34,20 @@ int apple_sn201202x_get_by_phy(ofnode phy, struct udevice **devp);
 int apple_sn201202x_host_power(struct udevice *dev);
 
 /**
+ * apple_sn201202x_host_attach() - wake the controller and wait for a partner
+ * @dev:	the controller
+ *
+ * For a host that starts its PHY after the attach: apple_sn201202x_host_power(),
+ * and for a controller that was in S0 already a wait for the attach as well.
+ * That wait is one for all controllers, as the stage before U-Boot took them
+ * to S0 together: empty ports cost it once.
+ *
+ * Return: one of APPLE_SN201202X_*, or a negative errno if the controller did
+ * not answer as expected
+ */
+int apple_sn201202x_host_attach(struct udevice *dev);
+
+/**
  * apple_sn201202x_host_power_off() - end what apple_sn201202x_host_power() did
  * @dev:	the controller
  *

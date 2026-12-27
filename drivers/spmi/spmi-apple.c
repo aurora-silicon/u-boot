@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-only
 /*
- * Apple SPMI controller, the register layout of the T8142 generation
- * (apple,t8142-spmi: also T8152). One command at a time through the command
+ * Apple SPMI controller, the register layouts of the T8142 generation
+ * (apple,t8142-spmi: also T8152) and of the M4 Pro and M4 Max
+ * (apple,t6041-spmi: also T6040). One command at a time through the command
  * and reply FIFOs, polled.
  *
  * Ported from aura's src/spmi.c.
@@ -17,15 +18,10 @@
 #include <spmi/spmi.h>
 #include <spmi/spmi-apple.h>
 
-#define SPMI_STATUS		0x200
-#define  SPMI_STATUS_RX_EMPTY	BIT(30)
-#define  SPMI_STATUS_TX_EMPTY	BIT(14)
-#define SPMI_CMD		0x210
 #define  SPMI_CMD_EXTRA		GENMASK(31, 16)
 #define  SPMI_CMD_ACTIVE	BIT(15)
 #define  SPMI_CMD_ADDR		GENMASK(14, 8)
 #define  SPMI_CMD_OPCODE	GENMASK(7, 0)
-#define SPMI_REPLY		0x220
 #define  SPMI_REPLY_PARITY	GENMASK(31, 16)
 #define  SPMI_REPLY_ACK		BIT(15)
 #define  SPMI_REPLY_ADDR	GENMASK(14, 8)
@@ -41,8 +37,34 @@
 #define SPMI_REPLY_POLL_US	10
 #define SPMI_REPLY_POLLS	1000
 
+/* The layouts differ only in these; T6041 has that of the older chips. */
+struct apple_spmi_regs {
+	u32 status;
+	u32 cmd;
+	u32 reply;
+	u32 rx_empty;
+	u32 tx_empty;
+};
+
+static const struct apple_spmi_regs apple_spmi_t6041 = {
+	.status = 0x0,
+	.cmd = 0x4,
+	.reply = 0x8,
+	.rx_empty = BIT(24),
+	.tx_empty = BIT(8),
+};
+
+static const struct apple_spmi_regs apple_spmi_t8142 = {
+	.status = 0x200,
+	.cmd = 0x210,
+	.reply = 0x220,
+	.rx_empty = BIT(30),
+	.tx_empty = BIT(14),
+};
+
 struct apple_spmi_priv {
 	void __iomem *base;
+	const struct apple_spmi_regs *regs;
 	struct uthread_mutex lock;	/* one command and its reply */
 };
 
@@ -50,6 +72,7 @@ static int apple_spmi_xfer(struct apple_spmi_priv *priv, u8 sid, u8 opc,
 			   u16 extra, const u8 *in, size_t len_in, u8 *out,
 			   size_t len_out)
 {
+	const struct apple_spmi_regs *regs = priv->regs;
 	size_t i, j;
 	u32 status, reply, data;
 
@@ -57,34 +80,34 @@ static int apple_spmi_xfer(struct apple_spmi_priv *priv, u8 sid, u8 opc,
 		return -EINVAL;
 
 	/* A command or a reply left in the FIFOs is somebody else's. */
-	status = readl(priv->base + SPMI_STATUS);
-	if (!(status & SPMI_STATUS_TX_EMPTY) || !(status & SPMI_STATUS_RX_EMPTY))
+	status = readl(priv->base + regs->status);
+	if (!(status & regs->tx_empty) || !(status & regs->rx_empty))
 		return -EBUSY;
 
 	writel(FIELD_PREP(SPMI_CMD_EXTRA, extra) | SPMI_CMD_ACTIVE |
 	       FIELD_PREP(SPMI_CMD_ADDR, sid) | FIELD_PREP(SPMI_CMD_OPCODE, opc),
-	       priv->base + SPMI_CMD);
+	       priv->base + regs->cmd);
 	for (i = 0; i < len_in;) {
 		data = 0;
 		for (j = 0; j < 4 && i < len_in; j++)
 			data |= (u32)in[i++] << (j * 8);
-		writel(data, priv->base + SPMI_CMD);
+		writel(data, priv->base + regs->cmd);
 	}
 
-	for (i = 0; readl(priv->base + SPMI_STATUS) & SPMI_STATUS_RX_EMPTY; i++) {
+	for (i = 0; readl(priv->base + regs->status) & regs->rx_empty; i++) {
 		if (i >= SPMI_REPLY_POLLS)
 			return -ETIMEDOUT;
 		udelay(SPMI_REPLY_POLL_US);
 	}
-	reply = readl(priv->base + SPMI_REPLY);
+	reply = readl(priv->base + regs->reply);
 	if (FIELD_GET(SPMI_REPLY_OPCODE, reply) != opc ||
 	    FIELD_GET(SPMI_REPLY_ADDR, reply) != sid)
 		return -EIO;
 
 	for (i = 0; i < len_out;) {
-		if (readl(priv->base + SPMI_STATUS) & SPMI_STATUS_RX_EMPTY)
+		if (readl(priv->base + regs->status) & regs->rx_empty)
 			return -EIO;
-		data = readl(priv->base + SPMI_REPLY);
+		data = readl(priv->base + regs->reply);
 		for (j = 0; j < 4 && i < len_out; j++)
 			out[i++] = data >> (j * 8);
 	}
@@ -179,12 +202,14 @@ static int apple_spmi_probe(struct udevice *dev)
 	struct apple_spmi_priv *priv = dev_get_priv(dev);
 
 	priv->base = dev_read_addr_ptr(dev);
+	priv->regs = (void *)dev_get_driver_data(dev);
 
 	return priv->base ? 0 : -EINVAL;
 }
 
 static const struct udevice_id apple_spmi_ids[] = {
-	{ .compatible = "apple,t8142-spmi" },
+	{ .compatible = "apple,t8142-spmi", .data = (ulong)&apple_spmi_t8142 },
+	{ .compatible = "apple,t6041-spmi", .data = (ulong)&apple_spmi_t6041 },
 	{ }
 };
 

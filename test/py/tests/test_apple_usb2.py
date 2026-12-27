@@ -469,6 +469,7 @@ static int recovery_error;
 static bool rings_mapped;
 #define apple_xhci_check_port(dev) 0
 #define apple_xhci_check_dma(dev) 0
+#define apple_xhci_wake_port(dev) record('H')
 #define dev_read_addr_size_name_ptr(dev, name, size) (*(size) = sizeof(caps), &caps)
 #define IS_ALIGNED(addr, align) (!((addr) % (align)))
 #define reset_get_by_index(dev, i, rst) 0
@@ -524,13 +525,13 @@ static void check(int stop, int reset, int phy, int release, const char *events)
 
 int main(void)
 {
-    /* Assert reset, read caps, fail registration, stop PHY and assert
+    /* Wake the port controller, assert reset, read caps, fail registration, stop PHY and assert
      * reset again. Only reclaim live rings if that second reset worked.
      */
-    failed_probe(true, 0, "ARXPACF");
-    failed_probe(true, -EIO, "ARXPAF");
-    failed_probe(false, 0, "ARXPAF");
-    failed_probe(false, -EIO, "ARXPAF");
+    failed_probe(true, 0, "HARXPACF");
+    failed_probe(true, -EIO, "HARXPAF");
+    failed_probe(false, 0, "HARXPAF");
+    failed_probe(false, -EIO, "HARXPAF");
     check(0, 0, 0, 0, "SRWRWCPAF");
     check(-EBUSY, 0, 0, 0, "SACPF");
     check(-ETIMEDOUT, 0, 0, 0, "SACPF");

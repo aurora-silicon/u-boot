@@ -4,6 +4,7 @@
  * only. Type-C negotiation and SuperSpeed routing belong to the OS.
  */
 
+#include <apple_sn201202x.h>
 #include <dm.h>
 #include <generic-phy.h>
 #include <reset.h>
@@ -102,6 +103,31 @@ static int apple_xhci_check_port(struct udevice *dev)
 	return 0;
 }
 
+/*
+ * The stage before U-Boot leaves the port controllers of the M4 Pro and M4 Max
+ * asleep. Wake that of this port and let its partner attach before the PHY
+ * starts, as Linux does: the attach resets the eUSB2 repeater between the two.
+ * A port whose controller does not answer is started all the same.
+ */
+static void apple_xhci_wake_port(struct udevice *dev)
+{
+	struct ofnode_phandle_args phy;
+	struct udevice *hpm;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SN201202X) ||
+	    !device_is_compatible(dev, "apple,t6040-dwc3"))
+		return;
+
+	ret = dev_read_phandle_with_args(dev, "phys", "#phy-cells", 0, 0, &phy);
+	if (!ret)
+		ret = apple_sn201202x_get_by_phy(phy.node, &hpm);
+	if (!ret)
+		ret = apple_sn201202x_host_attach(hpm);
+	if (ret < 0)
+		dev_warn(dev, "port controller not woken (%d)\n", ret);
+}
+
 static int apple_xhci_probe(struct udevice *dev)
 {
 	struct apple_xhci_plat *plat = dev_get_plat(dev);
@@ -127,6 +153,8 @@ static int apple_xhci_probe(struct udevice *dev)
 	ret = reset_get_by_index(dev, 0, &plat->reset);
 	if (ret)
 		return ret;
+
+	apple_xhci_wake_port(dev);
 
 	/* Stop inherited state on every start, including after usb stop. */
 	ret = reset_assert(&plat->reset);

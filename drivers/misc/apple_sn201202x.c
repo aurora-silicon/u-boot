@@ -315,6 +315,29 @@ int apple_sn201202x_host_power(struct udevice *dev)
 	return ret;
 }
 
+int apple_sn201202x_host_attach(struct udevice *dev)
+{
+	static ulong start;
+	int ret;
+
+	ret = apple_sn201202x_host_power(dev);
+	if (ret != APPLE_SN201202X_KEPT)
+		return ret;
+
+	if (!start)
+		start = get_timer(0);
+	for (;;) {
+		ret = sn201202x_plug(dev);
+		if (ret < 0)
+			return ret;
+		if (ret)
+			return APPLE_SN201202X_ATTACHED;
+		if (get_timer(start) >= TPS_ATTACH_MS)
+			return APPLE_SN201202X_EMPTY;
+		mdelay(TPS_ATTACH_POLL_MS);
+	}
+}
+
 int apple_sn201202x_host_power_off(struct udevice *dev)
 {
 	struct sn201202x_priv *priv = dev_get_priv(dev);

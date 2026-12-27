@@ -170,6 +170,11 @@ free_reset:
 	return ret;
 }
 
+/*
+ * Always succeed. An error would keep the device active and end the removal
+ * of the devices behind it. The second pass before the OS starts would then
+ * come here again, for a controller whose rings are already gone.
+ */
 static int apple_xhci_remove(struct udevice *dev)
 {
 	struct apple_xhci_plat *plat = dev_get_plat(dev);
@@ -183,8 +188,11 @@ static int apple_xhci_remove(struct udevice *dev)
 	if (forced_reset) {
 		dev_warn(dev, "xHCI stop failed (%d), asserting DWC3 reset\n", ret);
 		ret = reset_assert(&plat->reset);
-		if (ret)
-			return ret;
+		if (ret) {
+			dev_err(dev, "DWC3 reset failed (%d), keeping its rings\n", ret);
+			reset_free(&plat->reset);
+			return 0;
+		}
 	}
 
 	xhci_cleanup(ctrl);
@@ -193,8 +201,11 @@ static int apple_xhci_remove(struct udevice *dev)
 		err = reset_free(&plat->reset);
 	else
 		err = reset_release_all(&plat->reset, 1);
+	if (ret || err)
+		dev_err(dev, "port did not stop cleanly (PHY %d, reset %d)\n",
+			ret, err);
 
-	return ret ? ret : err;
+	return 0;
 }
 
 static const struct udevice_id apple_xhci_ids[] = {

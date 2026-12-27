@@ -40,7 +40,7 @@ HARNESS = r'''
 
 typedef uint64_t u64, phys_addr_t, phys_size_t, fdt_addr_t, fdt_size_t, resource_size_t;
 typedef int ofnode;
-#define CONFIG_NR_DRAM_BANKS 16
+#define CONFIG_NR_DRAM_BANKS 32
 #define CONFIG_IS_ENABLED(x) 1	/* OF_TRANSLATE, as in apple_m1_defconfig */
 #define __section(s)
 #define debug(...) do { } while (0)
@@ -280,10 +280,10 @@ CASES = {
     **{name: tree(BANK + body) for name, (body, _) in FRAMEBUFFERS.items()},
     'j700': tree(memory('memory@10000000000', J700_RANGES)),
     'one-range': tree(memory('memory@800000000', [(0x800000000, 0x200000000)])),
-    'limit': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(16)])),
-    'over-limit': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(17)])),
-    'over-limit-split': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(10)]) +
-                             memory('memory@1', [(0x100000 * i, 0x1000) for i in range(7)])),
+    'limit': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(32)])),
+    'over-limit': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(33)])),
+    'over-limit-split': tree(memory('memory@0', [(0x10000 * i, 0x1000) for i in range(20)]) +
+                             memory('memory@1', [(0x100000 * i, 0x1000) for i in range(13)])),
     'two-nodes': tree(memory('memory@800000000', [(0x800000000, 0x1000), (0x900000000, 0x2000)]) +
                       memory('memory@a00000000', [(0xa00000000, 0x3000)])),
     'first-empty': tree(memory('memory@0', None) + memory('memory@1', [(0x1000, 0x1000)])),
@@ -336,7 +336,7 @@ def test_apple_dram_banks(tmp_path):
     assert stats['old'] > 20 * stats['new']
     assert stats['new'] < 4 * stats['walk']
 
-    assert results['limit'][0]['banksize'] == 0 and len(results['limit'][1]) == 16
+    assert results['limit'][0]['banksize'] == 0 and len(results['limit'][1]) == 32
     assert results['over-limit'][0]['banksize'] == -7
     assert results['over-limit-split'][0]['banksize'] == -7
     assert results['two-nodes'][1] == [(0x800000000, 0x1000), (0x900000000, 0x2000),

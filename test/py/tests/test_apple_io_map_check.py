@@ -152,6 +152,7 @@ def prove(tmp_path, chip, drivers=None, edit=lambda s: s):
 def test_the_proof_of_a_covered_mac_has_no_failure(tmp_path):
     lines = prove(tmp_path, 'apple,t6022')
     assert not [name for name, line in lines.items() if line[0] is False]
+    assert lines['panic-page-tables'][0] is True
     assert {'chip-listed', 'registers-mapped', 'disk-driver', 'usb-driver', 'keyboard-driver',
             'panic-list', 'panic-page-tables', 'panic-disk-stop',
             'panic-keyboard-handover'} == set(lines)

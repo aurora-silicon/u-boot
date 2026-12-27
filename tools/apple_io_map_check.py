@@ -326,9 +326,11 @@ class Drivers:
         self.disk = {c: live[hw] == 'true' for c, hw in
                      re.findall(r'\.compatible = "([^"]+)",\s*\.data = \(ulong\)&(\w+)', nvme)}
         board = (tree / 'arch/arm/mach-apple/board.c').read_text()
-        size = re.search(r'get_page_table_size\(void\)\n\{\n\treturn SZ_(\d+)K;', board)
-        self.table_space = int(size[1]) << 10 if size else 0
-        self.banks = 16     # CONFIG_NR_DRAM_BANKS in the Apple defconfigs
+        size = re.search(r'get_page_table_size\(void\)\n\{\n\treturn SZ_(\d+)([KM]);', board)
+        self.table_space = (int(size[1]) << (20 if size[2] == 'M' else 10)) if size else 0
+        defconfig = (tree / 'configs/apple_m1_defconfig').read_text()
+        banks = re.search(r'^CONFIG_NR_DRAM_BANKS=(\d+)$', defconfig, re.M)
+        self.banks = int(banks[1]) if banks else 16
         if not self.keyboard or not self.disk or not size:
             raise Bad('keyboard driver, disk driver or page table size not understood')
 

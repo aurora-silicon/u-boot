@@ -636,11 +636,15 @@ static int apple_mtp_kbd_handoff(struct udevice *dev)
 	if (priv->j713 && priv->handoff_error)
 		return priv->handoff_error;
 
-	/* A stopped producer may leave a partial header that never grows. */
+	/* A stopped or live producer may leave a partial header or stream continuously. */
 	start = get_timer(0);
 	while (readl(priv->local + DATA_RX_COUNT)) {
-		if (priv->j713 && get_timer(start) >= 100)
-			return -ETIME;
+		if (get_timer(start) >= 100) {
+			dev_err(dev, "Timed out draining FIFO\n");
+			if (priv->j713)
+				return -ETIME;
+			break;
+		}
 		ret = apple_mtp_kbd_check(input);
 		if (ret < 0) {
 			dev_err(dev, "Failed to drain FIFO\n");
@@ -657,11 +661,25 @@ static int apple_mtp_kbd_handoff(struct udevice *dev)
 			return ret;
 		debug("mtpkbd: replayed %u startup bytes for Linux\n", priv->init_size);
 	} else if (priv->announce) {
+		start = get_timer(0);
+		while (readl(priv->rmt + DATA_TX_FREE) < priv->init_size) {
+			if (get_timer(start) >= 100) {
+				dev_err(dev, "Timed out waiting for replay FIFO space\n");
+				goto free_cache;
+			}
+		}
 		/* T8140 aborts byte writes to DATA_TX8. */
 		for (i = 0; i < priv->init_size; i += sizeof(u32))
 			writel(get_unaligned_le32(priv->init_data + i),
 			       priv->rmt + DATA_TX32);
 	} else {
+		start = get_timer(0);
+		while (readl(priv->rmt + DATA_TX_FREE) < priv->init_size) {
+			if (get_timer(start) >= 100) {
+				dev_err(dev, "Timed out waiting for replay FIFO space\n");
+				goto free_cache;
+			}
+		}
 		for (i = 0; i < priv->init_size; i++)
 			writel(priv->init_data[i], priv->rmt + DATA_TX8);
 	}

@@ -348,15 +348,19 @@ int apple_sn201202x_host_power_off(struct udevice *dev)
  */
 int apple_sn201202x_get_by_phy(ofnode phy, struct udevice **devp)
 {
-	static const char *const down[] = { "ports", "port@0", "endpoint" };
-	ofnode node = phy;
+	ofnode node;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(down); i++) {
-		node = ofnode_find_subnode(node, down[i]);
-		if (!ofnode_valid(node))
-			return -ENOENT;
-	}
+	node = ofnode_find_subnode(phy, "ports");
+	if (ofnode_valid(node))
+		node = ofnode_find_subnode(node, "port@0");
+	else
+		node = ofnode_find_subnode(phy, "port");
+	if (!ofnode_valid(node))
+		return -ENOENT;
+	node = ofnode_find_subnode(node, "endpoint");
+	if (!ofnode_valid(node))
+		return -ENOENT;
 	node = ofnode_parse_phandle(node, "remote-endpoint", 0);
 	for (i = 0; i < 4 && ofnode_valid(node); i++)
 		node = ofnode_get_parent(node);

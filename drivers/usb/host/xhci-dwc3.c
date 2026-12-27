@@ -399,6 +399,7 @@ static int xhci_dwc3_t8152_bind(struct udevice *dev)
 
 static const struct udevice_id xhci_dwc3_t8152_ids[] = {
 	{ .compatible = "apple,t8152-dwc3" },
+	{ .compatible = "apple,t6050-dwc3" },
 	{ }
 };
 

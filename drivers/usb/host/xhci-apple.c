@@ -47,6 +47,10 @@ static int apple_xhci_check_dma(struct udevice *dev)
 	ret = uclass_get_device_by_ofnode(UCLASS_IOMMU, args.node, &first);
 	if (ret)
 		return ret;
+	/* The M4 Pro and Max have one DART per stream, mapped in lockstep. */
+	if (device_is_compatible(dev, "apple,t6040-dwc3") &&
+	    dev->num_iommus == count)
+		return 0;
 	if (first != dev->iommu &&
 	    (!apple_dart_is_bypass(first) || !apple_dart_is_bypass(dev->iommu))) {
 		dev_err(dev, "Cannot share DMA mappings across separate DARTs\n");
@@ -61,6 +65,7 @@ static int apple_xhci_check_port(struct udevice *dev)
 {
 	struct ofnode_phandle_args rst, phy;
 	ofnode node = dev_ofnode(dev), child;
+	bool t6040 = device_is_compatible(dev, "apple,t6040-dwc3");
 	int index, ret;
 
 	if (usb_get_dr_mode(node) != USB_DR_MODE_OTG ||
@@ -84,9 +89,15 @@ static int apple_xhci_check_port(struct udevice *dev)
 	if (ret)
 		return ret;
 	if (!ofnode_equal(rst.node, phy.node) || rst.args_count ||
-	    phy.args_count != 1 || phy.args[0] != PHY_TYPE_USB2 ||
-	    !ofnode_device_is_compatible(phy.node, "apple,t8132-atcphy"))
+	    phy.args_count != 1 || phy.args[0] != PHY_TYPE_USB2)
 		return -EINVAL;
+	if (t6040) {
+		if (!ofnode_device_is_compatible(phy.node, "apple,t6040-atcphy") ||
+		    ofnode_device_is_compatible(phy.node, "apple,t6032-atcphy"))
+			return -EINVAL;
+	} else if (!ofnode_device_is_compatible(phy.node, "apple,t8132-atcphy")) {
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -188,6 +199,7 @@ static int apple_xhci_remove(struct udevice *dev)
 
 static const struct udevice_id apple_xhci_ids[] = {
 	{ .compatible = "apple,t8132-dwc3" },
+	{ .compatible = "apple,t6040-dwc3" },
 	{ }
 };
 

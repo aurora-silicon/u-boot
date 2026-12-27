@@ -173,12 +173,18 @@ static int apple_pinctrl_pinmux_property_set(struct udevice *dev,
 	return ret ? ret : (int)pin_selector;
 }
 
+static int apple_pinctrl_bind(struct udevice *dev)
+{
+	struct udevice *child;
+
+	return device_bind(dev, &apple_gpio_driver, "apple_gpio", NULL,
+			   dev_ofnode(dev), &child);
+}
+
 static int apple_pinctrl_probe(struct udevice *dev)
 {
 	struct apple_pinctrl_priv *priv = dev_get_priv(dev);
 	struct ofnode_phandle_args args;
-	struct udevice *child;
-	int ret;
 
 	priv->base = dev_read_addr_ptr(dev);
 	if (!priv->base)
@@ -190,11 +196,6 @@ static int apple_pinctrl_probe(struct udevice *dev)
 			return -EINVAL;
 		priv->pin_count = args.args[2];
 	}
-
-	ret = device_bind(dev, &apple_gpio_driver, "apple_gpio", NULL,
-			  dev_ofnode(dev), &child);
-	if (ret)
-		return ret;
 
 	return 0;
 }
@@ -220,5 +221,6 @@ U_BOOT_DRIVER(pinctrl_apple) = {
 	.of_match = apple_pinctrl_ids,
 	.priv_auto = sizeof(struct apple_pinctrl_priv),
 	.ops = &apple_pinctrl_ops,
+	.bind = apple_pinctrl_bind,
 	.probe = apple_pinctrl_probe,
 };

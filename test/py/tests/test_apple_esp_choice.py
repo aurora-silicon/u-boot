@@ -7,6 +7,7 @@ import pytest
 
 HARNESS = r'''
 #include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,8 +65,8 @@ static struct blk_desc *blk_get_devnum_by_uclass_id(int id, int devnum)
 static struct udevice *dev_get_parent(struct udevice *d) { return d; }
 static int part_get_info(struct blk_desc *d, int p, struct disk_partition *info)
 {
-	if (p > nparts)
-		return -1;
+	if (p > nparts || !strcmp(pid[p - 1], "-"))
+		return -ENOENT;
 	strlcpy(info->uuid, pid[p - 1], sizeof(info->uuid));
 	info->bootable = has(p, 'E') ? PART_EFI_SYSTEM_PARTITION : 0;
 	return 0;
@@ -178,6 +179,12 @@ CASES = [
      '0:2', False, None),
     # No ESP at all.
     ('no-esp', OS_A, [f'{ROOT}:R'], '-', False, None),
+    # Empty GPT partition slot (deleted partition) before the named ESP.
+    ('sparse-gpt-named', OS_A, [f'{ROOT}:R', '-:', f'{OS_A}:ERLV'],
+     '0:3', False, None),
+    # Empty GPT slot between two installations.
+    ('sparse-gpt-two', OS_B, [f'{OS_A}:ERLV', '-:', f'{OS_B}:ERLV'],
+     '0:3', False, None),
 ]
 
 

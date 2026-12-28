@@ -356,7 +356,7 @@ static void reset(void)
     memset(asc, 0, sizeof(asc));
     memset(rings, 0, sizeof(rings));
     allocs = frees = uncached = mapped = shutdowns = session_frees = map_error = boot_error = 0;
-    silent = crash = dev.active = false;
+    silent = crash = dev.active = apple_mtp_scm_booted = false;
     queued = taken = tx_pos = started = idle = enables = frames_sent = nkeys = 0;
 }
 
@@ -393,7 +393,7 @@ static void check_fdt(void *blob)
     static const struct { const char *name; u32 off, size; bool dma; } want[] = {
         { "tables", 0, 0x8000, false }, { "startup", 0x10000, 0x10000, false },
         { "rx-immediate", 0x200000, 0x200000, true }, { "tx", 0x400000, 0x200000, true },
-        { "rx-opportunistic", 0x600000, 0x4000, true }, { "rtkit", 0x610000, 0x1f0000, true },
+        { "rx-opportunistic", 0x600000, 0x10000, true }, { "rtkit", 0x610000, 0x1f0000, true },
     };
     int node = fdt_path_offset(blob, "/soc/input@314600000"), len, n = 0, sub;
     const fdt32_t *r = fdt_getprop(blob, node, "memory-region", &len);
@@ -412,6 +412,9 @@ static void check_fdt(void *blob)
         assert(fdt_stringlist_search(blob, node, "memory-region-names", want[i].name) == (int)i);
         iommu = fdt_getprop(blob, region, "iommu-addresses", &len);
         assert(!!iommu == want[i].dma);
+        /* No gap in what the device can write to. */
+        if (want[i].dma)
+            assert(want[i].off + want[i].size == (i + 1 < ARRAY_SIZE(want) ? want[i + 1].off : SZ_8M));
         if (iommu)
             assert(len == 20 && !memcmp(iommu + 4, reg, 16) && fdt32_ld((const void *)iommu) == client);
     }
@@ -478,6 +481,16 @@ static void test_session(void)
     ((u8 *)(imm + 2))[(imm[0] + SZ_2M - 8 - 8) % (SZ_2M - 8)] ^= 1;
     fw_send(0, 0x12, 2, 0, key, 12);
     assert(check() == 1 && nkeys == 3);
+
+    /* Typed ahead: one key for each check, in order, and none is lost. */
+    nkeys = 0;
+    for (int i = 0; i < 12; i++) {
+        key[3] = 0x04 + i;
+        fw_send(0, 0x12, 2, 0, key, 12);
+    }
+    for (int i = 0; i < 12; i++)
+        assert(check() == 1 && nkeys == i + 1 && keys[i][3] == 0x04 + i);
+    assert(!check() && nkeys == 12);
 
     /* Every offset at which a frame can wrap. */
     for (int i = 0; i < 3000; i++) {
@@ -556,6 +569,9 @@ static void test_probe_errors(void)
     reset();
     boot_error = -EPROTO;
     assert(apple_mtp_scm_start() == -EPROTO && !asc[0x44 / 4] && !mapped && !frees);
+    /* "mtpkbd start" probes it again: the firmware does not start twice. */
+    boot_error = 0;
+    assert(apple_mtp_scm_start() == -EBUSY && !asc[0x44 / 4] && allocs == 1 && !started);
     reset();
     silent = true;
     assert(apple_mtp_scm_start() == -ETIMEDOUT && !asc[0x44 / 4] && !mapped && !frees);

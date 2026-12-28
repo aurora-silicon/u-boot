@@ -99,7 +99,8 @@ static const struct {
 	{ "startup", ZONE_STARTUP, ZONE_STARTUP_SIZE, false },
 	{ "rx-immediate", ZONE_RX_IMM, RX_IMM_SIZE, true },
 	{ "tx", ZONE_TX, TX_SIZE, true },
-	{ "rx-opportunistic", ZONE_RX_OPP, SZ_16K, true },
+	/* Up to the next part: the MTP can write to all of it. */
+	{ "rx-opportunistic", ZONE_RX_OPP, ZONE_RTKIT - ZONE_RX_OPP, true },
 	{ "rtkit", ZONE_RTKIT, ZONE_SIZE - ZONE_RTKIT, true },
 };
 
@@ -338,7 +339,8 @@ static int apple_mtp_scm_check(struct input_config *input)
 		}
 	}
 
-	for (i = 0; i < 32; i++) {
+	/* One key at a time: the input FIFO drops what does not fit. */
+	for (i = 0; i < 32 && !keys; i++) {
 		imm = apple_mtp_scm_receive(input, priv, ZONE_RX_IMM, RX_IMM_SIZE, &keys);
 		if (imm >= 0)
 			opp = apple_mtp_scm_receive(input, priv, ZONE_RX_OPP, RX_OPP_SIZE, &keys);
@@ -435,6 +437,9 @@ static void apple_mtp_scm_free_zone(struct apple_mtp_scm_priv *priv)
 	priv->zone = NULL;
 }
 
+/* Set for good at the first start: a failed one must not be tried again. */
+static bool apple_mtp_scm_booted;
+
 /* Only for a session no OS will take: the firmware does not start again. */
 static void apple_mtp_scm_stop(struct udevice *dev)
 {
@@ -464,6 +469,7 @@ static int apple_mtp_scm_boot(struct apple_mtp_scm_priv *priv)
 	ulong start;
 	int i, ret;
 
+	apple_mtp_scm_booted = true;
 	writel(ASC_CPU_CTRL_RUN, priv->asc + ASC_CPU_CTRL);
 	ret = apple_rtkit_boot(priv->rtk);
 	if (!ret)
@@ -515,8 +521,8 @@ static int apple_mtp_scm_probe(struct udevice *dev)
 		ret = mbox_get_by_index(dev, 0, &priv->chan);
 	if (ret)
 		return ret;
-	/* Someone else's session: not ours to restart. */
-	if (readl(priv->asc + ASC_CPU_CTRL) & ASC_CPU_CTRL_RUN)
+	/* Someone else's session, or one that failed: not ours to restart. */
+	if (apple_mtp_scm_booted || readl(priv->asc + ASC_CPU_CTRL) & ASC_CPU_CTRL_RUN)
 		return -EBUSY;
 
 	priv->pkt = malloc(DCHID_MAX_PKT);

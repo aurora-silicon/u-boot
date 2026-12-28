@@ -643,3 +643,117 @@ int main(void)
     cfile.write_text(harness)
     subprocess.run(['cc', '-Wall', '-Werror', str(cfile), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_apple_t6050_combo_usb2(tmp_path):
+    """Exercise T6050 combo PHY dummy PIPE, USB2 host start/stop, and port reset."""
+    src = (Path(__file__).resolve().parents[3] / 'drivers/phy/phy-apple-atc.c').read_text()
+
+    def function(name):
+        start = src.rindex('static ', 0, src.index(name + '('))
+        return src[start:src.index('\n}', start) + 2]
+
+    harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef unsigned long fdt_size_t;
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
+#define FIELD_PREP(mask, val) ((val) << __builtin_ctz(mask))
+#define PHY_TYPE_USB2 4
+#define PHY_TYPE_USB3 5
+#define __iomem
+#define udelay(us) ((void)0)
+#define dev_err(...) ((void)0)
+struct power_domain { int dummy; };
+struct udevice { struct udevice *parent; void *priv; };
+struct reset_ctl { struct udevice *dev; };
+struct phy { struct udevice *dev; unsigned long id; };
+#define dev_get_priv(dev) ((dev)->priv)
+#define dev_get_parent(dev) ((dev)->parent)
+#define readl(addr) (*(u32 *)(addr))
+#define writel(val, addr) (*(u32 *)(addr) = (val))
+static int atcphy_apply_tunable(struct udevice *dev, void *regs, fdt_size_t size, const char *name)
+{
+    (void)dev; (void)regs; (void)size; (void)name;
+    return -ENOENT;
+}
+'''
+    harness += src[src.index('/* Core */'):src.index('/* Apply an "apple,tunable-')]
+    t6050_defs = src[src.index('#define PIPEHANDLER_MUX_CTRL_T6050_CLK'):
+                     src.index('static void apple_t6050_combo_usb2_stop(')]
+    harness += t6050_defs
+    for fn in ('apple_t6050_combo_usb2_stop', 'apple_t6050_combo_pipe_cold_dummy',
+               'apple_t6050_combo_usb2_start', 'apple_t6050_combo_usb2_reset',
+               'apple_t6050_combo_assert', 'apple_t6050_combo_deassert'):
+        harness += function(fn) + '\n'
+
+    harness += r'''
+static u32 pipe_regs[16], usb2_regs[8], usb2_dig_regs[4];
+#define PIPE(off) pipe_regs[(off) / 4]
+#define USB2(off) usb2_regs[(off) / 4]
+#define DIG(off) usb2_dig_regs[(off) / 4]
+
+int main(void)
+{
+    struct apple_t6050_combo_priv priv = {
+        .usb2phy = usb2_regs,
+        .usb2phy_size = sizeof(usb2_regs),
+        .usb2_digital = usb2_dig_regs,
+        .pipehandler = pipe_regs,
+    };
+    struct udevice rdev = { .priv = &priv };
+    struct udevice pdev = { .parent = &rdev };
+    struct reset_ctl rst = { .dev = &rdev };
+    struct phy phy_u2 = { .dev = &pdev, .id = PHY_TYPE_USB2 };
+    struct phy phy_u3 = { .dev = &pdev, .id = PHY_TYPE_USB3 };
+
+    /* Live non-dummy PIPE producer (e.g. native USB3 0x10) must be refused. */
+    PIPE(PIPEHANDLER_MUX_CTRL) = 0x10;
+    assert(apple_t6050_combo_deassert(&rst) == -EBUSY);
+    assert(!priv.usb2_active);
+
+    /* Cold uninitialized state (mux=0): parks on 0x42, starts USB2, releases reset. */
+    PIPE(PIPEHANDLER_MUX_CTRL) = 0;
+    USB2(USB2PHY_CTL) = USB2PHY_CTL_SIDDQ | USB2PHY_CTL_RESET | USB2PHY_CTL_PORT_RESET;
+    USB2(USB2PHY_MISCTUNE) = USB2PHY_MISCTUNE_APBCLK_GATE_OFF | USB2PHY_MISCTUNE_REFCLK_GATE_OFF;
+    assert(apple_t6050_combo_deassert(&rst) == 0);
+    assert(priv.usb2_active);
+    assert((PIPE(PIPEHANDLER_MUX_CTRL) & PIPEHANDLER_MUX_CTRL_T6050_MASK) ==
+           PIPEHANDLER_MUX_CTRL_T6050_DUMMY);
+    assert(PIPE(PIPEHANDLER_NONSELECTED_OVERRIDE) & PIPEHANDLER_DUMMY_PHY_EN);
+    assert(PIPE(PIPEHANDLER_AON_GEN) == PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+    assert((USB2(USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE) == USB2PHY_USBCTL_RUN);
+    assert(USB2(USB2PHY_SIG) & USB2PHY_SIG_HOST);
+    assert((DIG(USB2EVT_CTL) & (USB2EVT_CTL_LOAD_CNT | USB2EVT_CTL_EVT_EN)) ==
+           (USB2EVT_CTL_LOAD_CNT | USB2EVT_CTL_EVT_EN));
+
+    /* Port reset pulses PORT_RESET and leaves it cleared; USB3 is a no-op. */
+    assert(apple_t6050_combo_usb2_reset(&phy_u3) == 0);
+    assert(apple_t6050_combo_usb2_reset(&phy_u2) == 0);
+    assert(!(USB2(USB2PHY_CTL) & USB2PHY_CTL_PORT_RESET));
+
+    /* Assert puts DWC3 in reset and isolates/stops USB2 cleanly. */
+    assert(apple_t6050_combo_assert(&rst) == 0);
+    assert(!priv.usb2_active);
+    assert(PIPE(PIPEHANDLER_AON_GEN) == PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+    assert((USB2(USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE) == USB2PHY_USBCTL_ISOLATION);
+    assert(USB2(USB2PHY_CTL) & (USB2PHY_CTL_SIDDQ | USB2PHY_CTL_RESET | USB2PHY_CTL_PORT_RESET));
+    assert(USB2(USB2PHY_MISCTUNE) &
+           (USB2PHY_MISCTUNE_APBCLK_GATE_OFF | USB2PHY_MISCTUNE_REFCLK_GATE_OFF));
+
+    /* Second cycle works from parked dummy state 0x42. */
+    assert(apple_t6050_combo_deassert(&rst) == 0);
+    assert(priv.usb2_active);
+    assert(apple_t6050_combo_assert(&rst) == 0);
+    return 0;
+}
+'''
+    cfile = tmp_path / 't6050-combo-usb2.c'
+    binary = tmp_path / 't6050-combo-usb2'
+    cfile.write_text(harness)
+    subprocess.run(['cc', '-Wall', '-Werror', str(cfile), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

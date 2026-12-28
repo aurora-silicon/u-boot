@@ -15,6 +15,7 @@
 #include <dm/device-internal.h>
 #include <dm/device_compat.h>
 #include <generic-phy.h>
+#include <power-domain.h>
 #include <reset-uclass.h>
 #include <asm/io.h>
 #include <dt-bindings/phy/phy.h>
@@ -915,4 +916,332 @@ U_BOOT_DRIVER(apple_usb2_reset) = {
 	.priv_auto = sizeof(struct apple_atcphy_priv),
 	/* The host still needs its PHY and reset during the first remove pass. */
 	.flags = DM_FLAG_OS_PREPARE | DM_FLAG_VITAL,
+};
+
+/*
+ * T6050 combo PHY (apple,t6050-combo-phy): USB2 host mode only in U-Boot.
+ * SuperSpeed lanes, USB4/CIO, DisplayPort, and the PHY wrapper/firmware stay
+ * powered off for the OS.
+ */
+#define PIPEHANDLER_MUX_CTRL_T6050_CLK		GENMASK(6, 4)
+#define PIPEHANDLER_MUX_CTRL_T6050_DATA		GENMASK(1, 0)
+#define PIPEHANDLER_MUX_CTRL_T6050_MASK		(PIPEHANDLER_MUX_CTRL_T6050_CLK | \
+						 PIPEHANDLER_MUX_CTRL_T6050_DATA)
+#define PIPEHANDLER_MUX_CTRL_T6050_DUMMY	(FIELD_PREP(PIPEHANDLER_MUX_CTRL_T6050_CLK, 4) | \
+						 PIPEHANDLER_MUX_CTRL_DATA_DUMMY)
+
+struct apple_t6050_combo_priv {
+	void __iomem *usb2phy;
+	fdt_size_t usb2phy_size;
+	void __iomem *usb2_digital;
+	void __iomem *pipehandler;
+	struct power_domain pd_aon;
+	struct power_domain pd_common;
+	struct power_domain pd_usb;
+	bool pd_aon_ok;
+	bool pd_common_ok;
+	bool pd_usb_ok;
+	bool usb2_active;
+};
+
+static void apple_t6050_combo_usb2_stop(struct apple_t6050_combo_priv *priv)
+{
+	if (!priv->usb2_active)
+		return;
+
+	if (!(readl(priv->usb2phy + USB2PHY_CTL) & USB2PHY_CTL_PORT_RESET)) {
+		set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+		udelay(5000);
+	}
+	mask32(priv->usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_ISOLATION);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	set32(priv->usb2phy + USB2PHY_MISCTUNE,
+	      USB2PHY_MISCTUNE_APBCLK_GATE_OFF |
+	      USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	udelay(1);
+	priv->usb2_active = false;
+}
+
+static int apple_t6050_combo_pipe_cold_dummy(struct apple_t6050_combo_priv *priv)
+{
+	void __iomem *mux_reg = priv->pipehandler + PIPEHANDLER_MUX_CTRL;
+	u32 mux;
+
+	if (readl(priv->pipehandler + PIPEHANDLER_AON_GEN) &
+	    PIPEHANDLER_AON_GEN_DWC3_RESET_N)
+		return -EBUSY;
+
+	mux = readl(mux_reg) & PIPEHANDLER_MUX_CTRL_T6050_MASK;
+	/* Only park an uninitialized or already-dummy PIPE; leave live producers alone. */
+	if (mux != 0 && (mux & PIPEHANDLER_MUX_CTRL_T6050_DATA) !=
+			PIPEHANDLER_MUX_CTRL_DATA_DUMMY)
+		return -EBUSY;
+
+	if (mux != PIPEHANDLER_MUX_CTRL_T6050_DUMMY) {
+		mask32(mux_reg, PIPEHANDLER_MUX_CTRL_T6050_CLK, 0);
+		udelay(10);
+		mask32(mux_reg, PIPEHANDLER_MUX_CTRL_T6050_DATA,
+		       PIPEHANDLER_MUX_CTRL_DATA_DUMMY);
+		udelay(10);
+		mask32(mux_reg, PIPEHANDLER_MUX_CTRL_T6050_CLK,
+		       FIELD_PREP(PIPEHANDLER_MUX_CTRL_T6050_CLK, 4));
+		udelay(10);
+		if ((readl(mux_reg) & PIPEHANDLER_MUX_CTRL_T6050_MASK) !=
+		    PIPEHANDLER_MUX_CTRL_T6050_DUMMY)
+			return -EIO;
+	}
+
+	return 0;
+}
+
+static int apple_t6050_combo_usb2_start(struct udevice *dev)
+{
+	struct apple_t6050_combo_priv *priv = dev_get_priv(dev);
+	int ret;
+
+	ret = atcphy_apply_tunable(dev, priv->usb2phy, priv->usb2phy_size,
+				   "apple,tunable-usb2-default");
+	if (ret && ret != -ENOENT)
+		return ret;
+
+	ret = atcphy_apply_tunable(dev, priv->usb2phy, priv->usb2phy_size,
+				   "apple,tunable-usb2-host");
+	if (ret && ret != -ENOENT)
+		return ret;
+
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+	udelay(10000);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	udelay(10);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	set32(priv->usb2_digital + USB2EVT_CTL,
+	      USB2EVT_CTL_LOAD_CNT | USB2EVT_CTL_EVT_EN);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	clear32(priv->usb2phy + USB2PHY_MISCTUNE,
+		USB2PHY_MISCTUNE_APBCLK_GATE_OFF |
+		USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	udelay(5030);
+	mask32(priv->usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_RUN);
+	priv->usb2_active = true;
+
+	return 0;
+}
+
+static int apple_t6050_combo_usb2_reset(struct phy *phy)
+{
+	struct udevice *rdev = dev_get_parent(phy->dev);
+	struct apple_t6050_combo_priv *priv = dev_get_priv(rdev);
+
+	if (phy->id != PHY_TYPE_USB2 || !priv->usb2_active)
+		return 0;
+
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	if (!(readl(priv->usb2phy + USB2PHY_CTL) & USB2PHY_CTL_PORT_RESET))
+		return -EIO;
+	udelay(5000);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	if (readl(priv->usb2phy + USB2PHY_CTL) & USB2PHY_CTL_PORT_RESET)
+		return -EIO;
+
+	return 0;
+}
+
+static const struct phy_ops apple_t6050_combo_phy_ops = {
+	.of_xlate = apple_atcphy_of_xlate,
+	.reset = apple_t6050_combo_usb2_reset,
+};
+
+static struct driver apple_t6050_combo_phy_driver = {
+	.name = "apple-t6050-combo-phy",
+	.id = UCLASS_PHY,
+	.ops = &apple_t6050_combo_phy_ops,
+};
+
+static int apple_t6050_combo_reset_of_xlate(struct reset_ctl *reset_ctl,
+					    struct ofnode_phandle_args *args)
+{
+	if (args->args_count != 1 || args->args[0] != 0)
+		return -EINVAL;
+
+	reset_ctl->id = args->args[0];
+	return 0;
+}
+
+static int apple_t6050_combo_assert(struct reset_ctl *rst)
+{
+	struct apple_t6050_combo_priv *priv = dev_get_priv(rst->dev);
+
+	clear32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+		PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	set32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+	      PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+	apple_t6050_combo_usb2_stop(priv);
+
+	return 0;
+}
+
+static int apple_t6050_combo_deassert(struct reset_ctl *rst)
+{
+	struct apple_t6050_combo_priv *priv = dev_get_priv(rst->dev);
+	int ret;
+
+	clear32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+		PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	set32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+	      PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+
+	ret = apple_t6050_combo_pipe_cold_dummy(priv);
+	if (ret) {
+		dev_err(rst->dev, "failed to park T6050 PIPE on dummy (%d)\n", ret);
+		return ret;
+	}
+
+	ret = apple_t6050_combo_usb2_start(rst->dev);
+	if (ret) {
+		dev_err(rst->dev, "failed to start T6050 USB2 PHY (%d)\n", ret);
+		return ret;
+	}
+
+	set32(priv->pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE,
+	      PIPEHANDLER_DUMMY_PHY_EN);
+	clear32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+	set32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+	      PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+
+	return 0;
+}
+
+static const struct reset_ops apple_t6050_combo_reset_ops = {
+	.of_xlate = apple_t6050_combo_reset_of_xlate,
+	.rst_assert = apple_t6050_combo_assert,
+	.rst_deassert = apple_t6050_combo_deassert,
+};
+
+static int apple_t6050_combo_pd_enable(struct udevice *dev, const char *name,
+				       struct power_domain *pd, bool *ok)
+{
+	int ret;
+
+	ret = power_domain_get_by_name(dev, pd, name);
+	if (ret)
+		return ret;
+
+	*ok = true;
+	ret = power_domain_on(pd);
+	if (ret && ret != -EALREADY)
+		return ret;
+
+	return 0;
+}
+
+static int apple_t6050_combo_bind(struct udevice *dev)
+{
+	struct udevice *child;
+
+	return device_bind(dev, &apple_t6050_combo_phy_driver,
+			   "apple-t6050-combo-phy", NULL, dev_ofnode(dev),
+			   &child);
+}
+
+static int apple_t6050_combo_probe(struct udevice *dev)
+{
+	struct apple_t6050_combo_priv *priv = dev_get_priv(dev);
+	fdt_size_t size;
+	int ret;
+
+	priv->usb2phy = dev_read_addr_size_name_ptr(dev, "usb2phy",
+						    &priv->usb2phy_size);
+	if (!priv->usb2phy || !IS_ALIGNED((uintptr_t)priv->usb2phy, sizeof(u32)) ||
+	    priv->usb2phy_size < USB2PHY_MISCTUNE + sizeof(u32))
+		return -EINVAL;
+
+	priv->usb2_digital = dev_read_addr_size_name_ptr(dev, "usb2-digital",
+							 &size);
+	if (!priv->usb2_digital ||
+	    !IS_ALIGNED((uintptr_t)priv->usb2_digital, sizeof(u32)) ||
+	    size < sizeof(u32))
+		return -EINVAL;
+
+	priv->pipehandler = dev_read_addr_size_name_ptr(dev, "pipehandler",
+							&size);
+	if (!priv->pipehandler ||
+	    !IS_ALIGNED((uintptr_t)priv->pipehandler, sizeof(u32)) ||
+	    size < PIPEHANDLER_NONSELECTED_OVERRIDE + sizeof(u32))
+		return -EINVAL;
+
+	/* Power only usb-aon, common, and usb; leave wrapper/DP domains off. */
+	ret = apple_t6050_combo_pd_enable(dev, "usb-aon", &priv->pd_aon,
+					  &priv->pd_aon_ok);
+	if (ret)
+		goto err;
+
+	ret = apple_t6050_combo_pd_enable(dev, "common", &priv->pd_common,
+					  &priv->pd_common_ok);
+	if (ret)
+		goto err;
+
+	ret = apple_t6050_combo_pd_enable(dev, "usb", &priv->pd_usb,
+					  &priv->pd_usb_ok);
+	if (ret)
+		goto err;
+
+	return 0;
+
+err:
+	if (priv->pd_usb_ok)
+		power_domain_free(&priv->pd_usb);
+	if (priv->pd_common_ok)
+		power_domain_free(&priv->pd_common);
+	if (priv->pd_aon_ok)
+		power_domain_free(&priv->pd_aon);
+	priv->pd_usb_ok = false;
+	priv->pd_common_ok = false;
+	priv->pd_aon_ok = false;
+	return ret;
+}
+
+static int apple_t6050_combo_remove(struct udevice *dev)
+{
+	struct apple_t6050_combo_priv *priv = dev_get_priv(dev);
+
+	clear32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+		PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	set32(priv->pipehandler + PIPEHANDLER_AON_GEN,
+	      PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+	apple_t6050_combo_usb2_stop(priv);
+
+	if (priv->pd_usb_ok)
+		power_domain_free(&priv->pd_usb);
+	if (priv->pd_common_ok)
+		power_domain_free(&priv->pd_common);
+	if (priv->pd_aon_ok)
+		power_domain_free(&priv->pd_aon);
+	priv->pd_usb_ok = false;
+	priv->pd_common_ok = false;
+	priv->pd_aon_ok = false;
+
+	return 0;
+}
+
+static const struct udevice_id apple_t6050_combo_phy_ids[] = {
+	{ .compatible = "apple,t6050-combo-phy" },
+	{ }
+};
+
+U_BOOT_DRIVER(apple_t6050_combo_reset) = {
+	.name = "apple-t6050-combo-reset",
+	.id = UCLASS_RESET,
+	.of_match = apple_t6050_combo_phy_ids,
+	.ops = &apple_t6050_combo_reset_ops,
+	.bind = apple_t6050_combo_bind,
+	.probe = apple_t6050_combo_probe,
+	.remove = apple_t6050_combo_remove,
+	.priv_auto = sizeof(struct apple_t6050_combo_priv),
+	/* Leave wrapper/DP domains off; keep USB2/reset alive through host remove. */
+	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF | DM_FLAG_OS_PREPARE | DM_FLAG_VITAL,
 };

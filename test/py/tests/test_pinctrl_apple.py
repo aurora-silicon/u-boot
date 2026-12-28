@@ -52,6 +52,7 @@ struct driver {
 	const char *name;
 	int id;
 	const struct udevice_id *of_match;
+	int (*bind)(struct udevice *dev);
 	int (*probe)(struct udevice *dev);
 	size_t priv_auto;
 	const void *ops;
@@ -389,7 +390,7 @@ static int case_probe_errors(void)
 	struct apple_pinctrl_priv priv;
 	u32 dummy[4] = { 0 };
 
-	/* device_bind() failure must propagate. */
+	/* device_bind() failure must propagate from bind(). */
 	memset(&dev, 0, sizeof(dev));
 	memset(&priv, 0, sizeof(priv));
 	dev.priv = &priv;
@@ -399,7 +400,7 @@ static int case_probe_errors(void)
 	mock_phandle_args.args[2] = 4;
 	mock_bind_ret = -ENOMEM;
 	mock_bind_calls = 0;
-	if (apple_pinctrl_probe(&dev) != -ENOMEM) {
+	if (apple_pinctrl_bind(&dev) != -ENOMEM) {
 		fprintf(stderr, "FAIL: device_bind error was ignored\n");
 		return 1;
 	}

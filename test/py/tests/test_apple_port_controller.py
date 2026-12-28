@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Wake a Type-C port controller through both SPMI layouts, on a simulated bus."""
+"""Wake Type-C port controllers through both SPMI layouts, on a simulated bus."""
 from pathlib import Path
 import subprocess
 
@@ -33,6 +33,10 @@ struct uthread_mutex { int unused; };
 #define uthread_mutex_lock(m) 0
 #define uthread_mutex_unlock(m) ((void)0)
 struct udevice { struct udevice *parent; void *priv; };
+static struct udevice hpm[4];
+#define device_foreach_child(pos, parent) for (pos = hpm; pos < hpm + 4; pos++)
+#define device_is_compatible(dev, name) (!strcmp(name, "apple,sn201202x"))
+#define device_probe(dev) 0
 #define dev_get_priv(dev) ((dev)->priv)
 #define sn201202x_mark(dev, what) ((void)0)
 static ulong now_us;
@@ -49,13 +53,18 @@ static void writel(u32 val, void *addr);
     harness += cut(hpm, 'static int sn201202x_select(',
                    'int apple_sn201202x_host_power_off(')
     harness += r'''
-/* The bus: both FIFOs of the controller and one port controller behind it */
-static u8 mmio[0x400], regs[128][16], sel, in[16];
+/* The bus: both FIFOs of the controller and four port controllers behind it */
+static const u8 sids[4] = { 0xc, 0xa, 0x8, 0x6 };
+static struct port {
+    u8 regs[128][16], sel;
+    bool awake, dead;
+    ulong attach_us;    /* when its partner attaches, 0: never */
+} ports[16];
+static struct port *cur;
+static u8 mmio[0x400], in[16];
 static const struct apple_spmi_regs *hw;
 static u32 rx[8], cmd;
 static int rx_len, rx_pos, in_len, in_pos, ssps;
-static bool awake, dead;
-static ulong attach_us;
 
 static void reply(u32 val, const u8 *data, int len)
 {
@@ -73,8 +82,6 @@ static u32 readl(void *addr)
 {
     long off = (u8 *)addr - mmio;
 
-    if (attach_us && now_us >= attach_us && !regs[TPS_REG_POWER_STATE][0])
-        regs[TPS_REG_STATUS][0] = 0xed;
     if (off == hw->status)
         return hw->tx_empty | (rx_pos == rx_len ? hw->rx_empty : 0);
     assert(off == hw->reply && rx_pos < rx_len);
@@ -92,30 +99,33 @@ static void writel(u32 val, void *addr)
             in[in_pos++] = val >> (i * 8);
         if (in_pos < in_len)
             return;
-        memcpy(regs[sel], in, in_len);
-        if (sel == TPS_REG_CMD1) {
+        memcpy(cur->regs[cur->sel], in, in_len);
+        if (cur->sel == TPS_REG_CMD1) {
             assert(!memcmp(in, "SSPS", 4));
-            regs[TPS_REG_POWER_STATE][0] = regs[TPS_REG_DATA1][0];
-            memset(regs[TPS_REG_CMD1], 0, 4);
+            cur->regs[TPS_REG_POWER_STATE][0] = cur->regs[TPS_REG_DATA1][0];
+            memset(cur->regs[TPS_REG_CMD1], 0, 4);
             ssps++;
         }
         reply(cmd, NULL, 0);
         return;
     }
-    if (dead)
+    assert(rx_pos == rx_len && val & BIT(15));
+    cur = &ports[val >> 8 & 0xf];
+    if (cur->dead)
         return;
-    assert(rx_pos == rx_len && val & BIT(15) && (val >> 8 & 0x7f) == 0xc);
+    cur->regs[TPS_REG_STATUS][0] = cur->attach_us && now_us >= cur->attach_us &&
+        !cur->regs[TPS_REG_POWER_STATE][0] ? 0xed : 0;
     if (op == SPMI_OPC_WAKEUP) {
-        awake = true;
+        cur->awake = true;
         reply(val, NULL, 0);
     } else if (op & SPMI_OPC_ZERO_WRITE) {
-        sel = op & 0x7f;
+        cur->sel = op & 0x7f;
         reply(val, NULL, 0);
     } else if ((op & 0xf0) == SPMI_OPC_EXT_READ) {
         if (val >> 16 == TPS_SPMI_SELECT)
-            reply(val, &sel, 1);
+            reply(val, &cur->sel, 1);
         else
-            reply(val, awake ? regs[sel] : zero, (op & 0xf) + 1);
+            reply(val, cur->awake ? cur->regs[cur->sel] : zero, (op & 0xf) + 1);
     } else {
         assert(!(op & 0xf0) && val >> 16 == TPS_SPMI_DATA);
         cmd = val;
@@ -125,54 +135,111 @@ static void writel(u32 val, void *addr)
 }
 
 /* attach: ms from now until the partner is there, or -1 for an empty port */
-static ulong check(const char *mode, u8 state, int attach, int want, int want_ssps)
+static void plug(int i, int attach)
 {
-    struct apple_spmi_priv bus_priv = { .base = mmio, .regs = hw };
-    struct sn201202x_priv priv = { .sid = 0xc };
-    struct udevice bus = { .priv = &bus_priv }, dev = { &bus, &priv };
-    ulong start = now_us;
-
-    memset(regs, 0, sizeof(regs));
-    memcpy(regs[TPS_REG_MODE], mode, 4);
-    regs[TPS_REG_POWER_STATE][0] = state;
-    attach_us = attach < 0 ? 0 : now_us + attach * 1000UL + 1;
-    rx_pos = rx_len = in_pos = in_len = ssps = 0;
-    awake = false;
-    assert(apple_sn201202x_host_attach(&dev) == want);
-    assert(ssps == want_ssps);
-    assert(dead || awake);
-    return (now_us - start) / 1000;
+    ports[sids[i]].attach_us = attach < 0 ? 0 : now_us + attach * 1000UL;
 }
 
-int main(void)
+static void setup(int i, u8 state, int attach)
+{
+    struct port *port = &ports[sids[i]];
+
+    memcpy(port->regs[TPS_REG_MODE], "APP ", 4);
+    port->regs[TPS_REG_POWER_STATE][0] = state;
+    plug(i, attach);
+}
+
+/* One start of a port: the result, and how long it took in ms */
+static ulong start(int i, int want)
+{
+    ulong from = now_us;
+
+    assert(apple_sn201202x_host_attach(&hpm[i]) == want);
+    /* The PHY starts now: its partner must have settled. */
+    if (want == APPLE_SN201202X_ATTACHED)
+        assert(now_us - ports[sids[i]].attach_us >= 1000000);
+    assert(want < 0 || ports[sids[i]].awake);
+    return (now_us - from) / 1000;
+}
+
+int main(int argc, char **argv)
 {
     static const struct apple_spmi_regs *const layouts[] = {
         &apple_spmi_t6041, &apple_spmi_t8142,
     };
+    struct apple_spmi_priv bus_priv = { .base = mmio };
+    struct sn201202x_priv priv[4] = {};
+    struct udevice bus = { .priv = &bus_priv };
+    ulong ms;
+    int i;
 
     now_us = 9000000;
-    hw = layouts[LAYOUT];
-    /* Handed over asleep in S0, as on the J575c, with the partner attached */
-    assert(check("APP ", 0, 0, APPLE_SN201202X_ATTACHED, 0) < 50);
-    /* The partner attaches a little later */
-    assert(check("APP ", 0, 200, APPLE_SN201202X_ATTACHED, 0) < 250);
-    /* Empty ports share one wait */
-    assert(check("APP ", 0, -1, APPLE_SN201202X_EMPTY, 0) <= TPS_ATTACH_MS);
-    assert(check("APP ", 0, -1, APPLE_SN201202X_EMPTY, 0) < 50);
-    /* Handed over in the boot power state */
-    assert(check("APP ", 7, 244, APPLE_SN201202X_ATTACHED, 1) < 300);
-    assert(check("APP ", 7, -1, APPLE_SN201202X_EMPTY, 1) >= TPS_ATTACH_MS);
-    /* No answer: an error, in bounded time */
-    dead = true;
-    assert(check("APP ", 0, 0, -ETIMEDOUT, 0) <= TPS_WAKE_MS + 20);
+    hw = bus_priv.regs = layouts[argv[1][0] - '0'];
+    for (i = 0; i < 4; i++) {
+        priv[i].sid = sids[i];
+        hpm[i] = (struct udevice){ &bus, &priv[i] };
+        setup(i, 0, -1);
+    }
+
+    switch (argv[2][0]) {
+    case 'b':
+        /* Handed over asleep in S0, as on the J575c: two partners settle together */
+        plug(0, 0);
+        plug(2, 0);
+        ms = start(0, APPLE_SN201202X_ATTACHED) + start(1, APPLE_SN201202X_EMPTY) +
+             start(2, APPLE_SN201202X_ATTACHED) + start(3, APPLE_SN201202X_EMPTY);
+        assert(ms < 1150);
+        /* A second start does not wait again */
+        ms = start(0, APPLE_SN201202X_ATTACHED) + start(1, APPLE_SN201202X_EMPTY);
+        assert(ms < 50);
+        /* but for a new partner, also at a port that had one before */
+        plug(1, 0);
+        assert(start(1, APPLE_SN201202X_ATTACHED) < 1050);
+        plug(0, -1);
+        assert(start(0, APPLE_SN201202X_EMPTY) < 50);
+        plug(0, 0);
+        assert(start(0, APPLE_SN201202X_ATTACHED) < 1050);
+        assert(!ssps);
+        break;
+    case 'e':
+        /* Empty ports share one short wait */
+        for (ms = 0, i = 0; i < 4; i++)
+            ms += start(i, APPLE_SN201202X_EMPTY);
+        assert(ms < 650);
+        break;
+    case 'l':
+        /* The partner attaches a little later */
+        plug(0, 300);
+        assert(start(0, APPLE_SN201202X_ATTACHED) < 1400);
+        break;
+    case 'p':
+        /* Handed over in the boot power state */
+        setup(0, 7, 300);
+        setup(1, 7, -1);
+        assert(start(0, APPLE_SN201202X_ATTACHED) < 1400);
+        assert(start(1, APPLE_SN201202X_EMPTY) < 550);
+        assert(ssps == 2);
+        break;
+    case 'd':
+        /* No answer from any: an error, in bounded time */
+        for (i = 0; i < 4; i++)
+            ports[sids[i]].dead = true;
+        assert(start(0, -ETIMEDOUT) < 2700);
+        assert(start(1, -ETIMEDOUT) < 550);
+        break;
+    default:
+        assert(0);
+    }
     return 0;
 }
 '''
-    for layout in range(2):
-        source = tmp_path / f'hpm{layout}.c'
-        binary = tmp_path / f'hpm{layout}'
-        source.write_text(harness)
-        subprocess.run(['cc', '-Wall', '-Werror', '-Wno-unused-function',
-                        '-fsanitize=address,undefined', f'-DLAYOUT={layout}',
-                        str(source), '-o', str(binary)], check=True)
-        subprocess.run([str(binary)], check=True)
+    source = tmp_path / 'hpm.c'
+    binary = tmp_path / 'hpm'
+    source.write_text(harness)
+    subprocess.run(['cc', '-Wall', '-Werror', '-Wno-unused-function',
+                    '-fsanitize=address,undefined', str(source), '-o', str(binary)],
+                   check=True)
+    # Each case is a boot of its own, on either SPMI layout
+    for layout in '01':
+        for case in 'belpd':
+            subprocess.run([str(binary), layout, case], check=True, timeout=30)

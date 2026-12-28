@@ -105,8 +105,9 @@ static int apple_xhci_check_port(struct udevice *dev)
 
 /*
  * The stage before U-Boot leaves the port controllers of the M4 Pro and M4 Max
- * asleep. Wake that of this port and let its partner attach before the PHY
- * starts, as Linux does: the attach resets the eUSB2 repeater between the two.
+ * asleep. Wake that of this port and let its partner attach and settle before
+ * the PHY starts, as Linux does: the attach resets the eUSB2 repeater between
+ * the two, and a PHY that starts too early after it sees no device.
  * A port whose controller does not answer is started all the same.
  */
 static void apple_xhci_wake_port(struct udevice *dev)

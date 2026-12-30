@@ -456,19 +456,29 @@ static int get_rtkit_helper(struct udevice *dev)
 }
 
 /*
- * The T6021 MTP firmware from macOS 13.5 survives a stop and a second start by
- * the OS; the one from 27.2 crashes. Treat every other version like 27.2.
+ * The T6020 and T6021 MTP firmware from macOS 13.5 survives a stop and a
+ * second start by the OS; the one from 27.2 crashes. Leave every other
+ * version to the OS.
  */
-static bool apple_mtp_kbd_t6021_restarts(void)
+static bool apple_mtp_kbd_t602x_blocked(void)
 {
-	ofnode chosen = ofnode_path("/chosen");
-	const char *version = ofnode_read_string(chosen, "aurora,os-fw-version");
+	ofnode chosen;
+	const char *version;
 
+	if (!of_machine_is_compatible("apple,t6020") &&
+	    !of_machine_is_compatible("apple,t6021"))
+		return false;
+
+	chosen = ofnode_path("/chosen");
+	if (!ofnode_valid(chosen))
+		return true;
+
+	version = ofnode_read_string(chosen, "aurora,os-fw-version");
 	/* Older loaders only write the previous name. */
 	if (!version)
 		version = ofnode_read_string(chosen, "asahi,os-fw-version");
 
-	return version && !strcmp(version, "13.5");
+	return !version || strcmp(version, "13.5");
 }
 
 static int apple_mtp_kbd_probe(struct udevice *dev)
@@ -481,10 +491,8 @@ static int apple_mtp_kbd_probe(struct udevice *dev)
 	u32 rx_irq;
 	fdt_addr_t reg;
 
-	/* This legacy helper cannot survive a stop and restart by the OS. */
-	if (of_machine_is_compatible("apple,t6020") ||
-	    (of_machine_is_compatible("apple,t6021") &&
-	     !apple_mtp_kbd_t6021_restarts()))
+	/* Leave T6020/T6021 MTP to the OS unless 13.5 OS firmware is present. */
+	if (apple_mtp_kbd_t602x_blocked())
 		return -ENODEV;
 	priv->j713 = apple_mtp_kbd_retained(dev);
 	if (priv->j713) {

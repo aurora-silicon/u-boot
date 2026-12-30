@@ -22,8 +22,9 @@ Internal ANS2 NVMe (``apple,t8152-nvme-ans2`` with SARTv4 ``apple,t8152-sart``
 and counted-FIFO ``apple,t8152-ans-mailbox``/``apple,t8152-smc-mailbox``) and
 EFI operating-system boot are supported with ``apple_m1_defconfig``. Aura
 quiesces ANS RTKit between stages; U-Boot wakes ANS to read the ESP and
-quiesces AP/IOP RTKit again on exit so Linux wakes ANS cleanly. USB, networking
-and built-in keyboard remain unqualified. Preserve the installed recovery loader.
+quiesces AP/IOP RTKit again on exit so Linux wakes ANS cleanly. USB keyboards
+work on the front and rear ports. Networking remains unqualified. Preserve the
+installed recovery loader.
 
 USB-C display handoff
 --------------------
@@ -64,6 +65,5 @@ A physical J873g run used public m1n1 to train four USB-C DisplayPort lanes
 and initialize 1280x720x32 scanout. U-Boot reported the active framebuffer
 and ``stdout=vidconsole,serial``, then booted Aurora WIP Linux with ``booti``.
 Linux registered ``simplefb`` and passed the 12-CPU and bounded frequency
-workloads. This qualifies the RAM boot path; EFI and persistent boot remain
-unqualified. The operator confirmed the Linux console and test banner were
-visible on the USB-C monitor.
+workloads. The operator confirmed the Linux console and test banner were visible
+on the USB-C monitor. This run qualified the RAM boot path only.

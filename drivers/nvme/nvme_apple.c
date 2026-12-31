@@ -127,6 +127,13 @@ struct apple_nvme_hw {
 	 * ANS_SECURE_LINEAR_SQ_CTRL.
 	 */
 	bool shared_nvmmu;
+	/*
+	 * T8132 aliases the NVMMU TCB registers inside the "nvme" register
+	 * window too, so upstream DTs omit "nvmmu" while older shipping DTs
+	 * carry both. Use "nvme" when its range covers ANS_NVMMU_TCB_STAT,
+	 * falling back to "nvmmu" for shorter legacy windows.
+	 */
+	bool nvmmu_aliased_in_nvme;
 	bool secure_reg_layout;
 	/*
 	 * T8152: on remove, disable the controller and quiesce RTKit (leaving
@@ -145,10 +152,12 @@ static const struct apple_nvme_hw apple_nvme_t8103_hw = {
 /*
  * The post-M4 (T8132 and later) register layout and I/O queue setup follow
  * Yureka Lilian's T8132 support in m1n1 (commit 53f8ee9b54ba, "nvme: support
- * T8132").
+ * T8132"). On T8132 the NVMMU registers are also accessible through the
+ * combined "nvme" aperture (m1n1 commit 543667fe0cb8 and Linux 304bc392dbfb).
  */
 static const struct apple_nvme_hw apple_nvme_t8132_hw = {
 	.post_m4 = true,
+	.nvmmu_aliased_in_nvme = true,
 	/*
 	 * Only namespace 1 holds anything a boot loader can use.  The others
 	 * (2 to 4 on the A18 Pro) are small system namespaces that the
@@ -157,6 +166,16 @@ static const struct apple_nvme_hw apple_nvme_t8132_hw = {
 	 * on top of it (GRUB searching every disk for a file system, say)
 	 * sends them commands.
 	 */
+	.max_ns_id = 1,
+};
+
+/*
+ * T8140 (A18 Pro) and T8142 (M5) use the post-M4 layout with a separate
+ * "nvmmu" window; the combined "nvme" alias is only verified on T8132, so
+ * keep requiring "nvmmu" here.
+ */
+static const struct apple_nvme_hw apple_nvme_t8140_hw = {
+	.post_m4 = true,
 	.max_ns_id = 1,
 };
 
@@ -966,6 +985,50 @@ static void apple_nvme_cleanup_probe(struct udevice *dev)
  */
 static bool apple_nvme_adopt_failed;
 
+/*
+ * Controllers whose NVMMU registers are aliased inside the "nvme" aperture
+ * may be described with only "nvme" and "ans" (upstream DT) or with an extra
+ * "nvmmu" entry (legacy shipping DT). Validate the supplied window sizes and
+ * reject a three-range loader fixup paired with only two names, which would
+ * misdirect "ans" accesses into the NVMMU aperture.
+ */
+static int apple_nvme_map_aliased_nvmmu_regs(struct udevice *dev,
+					     struct apple_nvme_priv *priv)
+{
+	fdt_size_t nvme_size = FDT_SIZE_T_NONE;
+	fdt_size_t asc_size = FDT_SIZE_T_NONE;
+	fdt_size_t nvmmu_size = FDT_SIZE_T_NONE;
+	void *base, *asc, *nvmmu;
+
+	base = dev_read_addr_size_name_ptr(dev, "nvme", &nvme_size);
+	asc = dev_read_addr_size_name_ptr(dev, "ans", &asc_size);
+	if (!base || !asc)
+		return -EINVAL;
+
+	nvmmu = dev_read_addr_size_name_ptr(dev, "nvmmu", &nvmmu_size);
+	if (asc_size == FDT_SIZE_T_NONE ||
+	    asc_size < REG_CPU_CTRL + sizeof(u32) ||
+	    nvme_size == FDT_SIZE_T_NONE ||
+	    nvme_size < ANS_IOSQ_DB + sizeof(u32) ||
+	    (!nvmmu && dev_read_addr_index(dev, 2) != FDT_ADDR_T_NONE))
+		return -EINVAL;
+
+	if (nvmmu && (nvmmu_size == FDT_SIZE_T_NONE ||
+		      nvmmu_size < ANS_NVMMU_TCB_STAT + sizeof(u32)))
+		return -EINVAL;
+
+	if (nvme_size >= ANS_NVMMU_TCB_STAT + sizeof(u32))
+		nvmmu = base;
+	else if (!nvmmu)
+		return -EINVAL;
+
+	priv->base = base;
+	priv->asc = asc;
+	priv->nvmmu = nvmmu;
+
+	return 0;
+}
+
 static int apple_nvme_probe(struct udevice *dev)
 {
 	struct apple_nvme_priv *priv = dev_get_priv(dev);
@@ -978,12 +1041,19 @@ static int apple_nvme_probe(struct udevice *dev)
 	priv->hw = (const struct apple_nvme_hw *)dev_get_driver_data(dev);
 
 	if (priv->hw->post_m4) {
-		priv->base = dev_read_addr_name_ptr(dev, "nvme");
-		priv->asc = dev_read_addr_name_ptr(dev, "ans");
-		priv->nvmmu = priv->hw->shared_nvmmu ?
-			      priv->base : dev_read_addr_name_ptr(dev, "nvmmu");
-		if (!priv->base || !priv->asc || !priv->nvmmu)
-			return -EINVAL;
+		if (priv->hw->nvmmu_aliased_in_nvme) {
+			ret = apple_nvme_map_aliased_nvmmu_regs(dev, priv);
+			if (ret)
+				return ret;
+		} else {
+			priv->base = dev_read_addr_name_ptr(dev, "nvme");
+			priv->asc = dev_read_addr_name_ptr(dev, "ans");
+			priv->nvmmu = priv->hw->shared_nvmmu ?
+				      priv->base :
+				      dev_read_addr_name_ptr(dev, "nvmmu");
+			if (!priv->base || !priv->asc || !priv->nvmmu)
+				return -EINVAL;
+		}
 	} else {
 		priv->base = dev_read_addr_ptr(dev);
 		if (!priv->base)
@@ -1135,9 +1205,9 @@ static const struct udevice_id apple_nvme_ids[] = {
 	 * controller there.
 	 */
 	{ .compatible = "apple,t8142-nvme-ans2",
-	  .data = (ulong)&apple_nvme_t8132_hw },
+	  .data = (ulong)&apple_nvme_t8140_hw },
 	{ .compatible = "apple,t8140-nvme-ans2",
-	  .data = (ulong)&apple_nvme_t8132_hw },
+	  .data = (ulong)&apple_nvme_t8140_hw },
 	{ .compatible = "apple,nvme-ans2",
 	  .data = (ulong)&apple_nvme_t8103_hw },
 	{ /* sentinel */ }

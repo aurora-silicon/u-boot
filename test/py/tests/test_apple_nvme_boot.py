@@ -25,6 +25,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef unsigned long long u64;
 typedef unsigned long long fdt_addr_t;
+typedef unsigned long long fdt_size_t;
 typedef unsigned long long phys_addr_t;
 typedef size_t phys_size_t;
 typedef unsigned long long fdt64_t;
@@ -39,6 +40,7 @@ typedef unsigned long long fdt64_t;
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
 #define FDT_ADDR_T_NONE ((fdt_addr_t)-1)
+#define FDT_SIZE_T_NONE (-1U)
 #define debug(...) ((void)0)
 #define UCLASS_NVME 1
 #define DM_FLAG_OS_PREPARE 1
@@ -89,6 +91,8 @@ static inline ulong dev_get_driver_data(const struct udevice *dev)
 int uclass_get(int id, struct uclass **ucp);
 void *dev_read_addr_ptr(const struct udevice *dev);
 void *dev_read_addr_name_ptr(const struct udevice *dev, const char *name);
+void *dev_read_addr_size_name_ptr(const struct udevice *dev, const char *name,
+				  fdt_size_t *size);
 fdt_addr_t dev_read_addr_index(const struct udevice *dev, int index);
 int dev_read_u32(const struct udevice *dev, const char *prop, u32 *out);
 ofnode ofnode_get_by_phandle(u32 phandle);
@@ -376,7 +380,15 @@ struct apple_rtkit {
 };
 
 static uint8_t fake_nvme_regs[0x30000];
+static uint8_t fake_nvmmu_regs[0x30000];
 static uint8_t fake_asc_regs[0x100];
+static void *mock_nvme_ptr;
+static void *mock_nvmmu_ptr;
+static void *mock_asc_ptr;
+static fdt_size_t mock_nvme_size;
+static fdt_size_t mock_nvmmu_size;
+static fdt_size_t mock_asc_size;
+static fdt_addr_t mock_reg2_addr;
 static int sart_add_calls;
 static size_t sart_last_add_size;
 static void *sart_last_add_paddr;
@@ -439,16 +451,55 @@ void *dev_read_addr_ptr(const struct udevice *dev)
 void *dev_read_addr_name_ptr(const struct udevice *dev, const char *name)
 {
 	(void)dev;
+	if (!strcmp(name, "nvme"))
+		return mock_nvme_ptr;
+	if (!strcmp(name, "nvmmu"))
+		return mock_nvmmu_ptr;
 	if (!strcmp(name, "ans"))
-		return fake_asc_regs;
-	return fake_nvme_regs;
+		return mock_asc_ptr;
+	return NULL;
+}
+
+void *dev_read_addr_size_name_ptr(const struct udevice *dev, const char *name,
+				  fdt_size_t *size)
+{
+	(void)dev;
+	if (!strcmp(name, "nvme")) {
+		if (!mock_nvme_ptr) {
+			*size = FDT_SIZE_T_NONE;
+			return NULL;
+		}
+		*size = mock_nvme_size;
+		return mock_nvme_ptr;
+	}
+	if (!strcmp(name, "nvmmu")) {
+		if (!mock_nvmmu_ptr) {
+			*size = FDT_SIZE_T_NONE;
+			return NULL;
+		}
+		*size = mock_nvmmu_size;
+		return mock_nvmmu_ptr;
+	}
+	if (!strcmp(name, "ans")) {
+		if (!mock_asc_ptr) {
+			*size = FDT_SIZE_T_NONE;
+			return NULL;
+		}
+		*size = mock_asc_size;
+		return mock_asc_ptr;
+	}
+	*size = FDT_SIZE_T_NONE;
+	return NULL;
 }
 
 fdt_addr_t dev_read_addr_index(const struct udevice *dev, int index)
 {
 	(void)dev;
-	assert(index == 1);
-	return (fdt_addr_t)(uintptr_t)fake_asc_regs;
+	if (index == 1)
+		return (fdt_addr_t)(uintptr_t)mock_asc_ptr;
+	if (index == 2)
+		return mock_reg2_addr;
+	return FDT_ADDR_T_NONE;
 }
 
 int dev_read_u32(const struct udevice *dev, const char *prop, u32 *out)
@@ -670,7 +721,15 @@ int nvme_shutdown(struct udevice *dev)
 static void reset_state(void)
 {
 	memset(fake_nvme_regs, 0, sizeof(fake_nvme_regs));
+	memset(fake_nvmmu_regs, 0, sizeof(fake_nvmmu_regs));
 	memset(fake_asc_regs, 0, sizeof(fake_asc_regs));
+	mock_nvme_ptr = fake_nvme_regs;
+	mock_nvmmu_ptr = fake_nvmmu_regs;
+	mock_asc_ptr = fake_asc_regs;
+	mock_nvme_size = sizeof(fake_nvme_regs);
+	mock_nvmmu_size = sizeof(fake_nvmmu_regs);
+	mock_asc_size = 0x4000;
+	mock_reg2_addr = FDT_ADDR_T_NONE;
 	sart_add_calls = 0;
 	sart_last_add_size = 0;
 	sart_last_add_paddr = NULL;
@@ -905,12 +964,180 @@ static void test_probe_nvme_init_failure_cleanup(void)
 	}
 }
 
+static const struct apple_nvme_hw *hw_for_compatible(const char *compat)
+{
+	for (size_t i = 0; apple_nvme_ids[i].compatible; i++) {
+		if (!strcmp(apple_nvme_ids[i].compatible, compat))
+			return (const struct apple_nvme_hw *)apple_nvme_ids[i].data;
+	}
+	return NULL;
+}
+
+static void prepare_live_ans(void)
+{
+	writel(REG_CPU_CTRL_RUN, fake_asc_regs + REG_CPU_CTRL);
+	writel(ANS_BOOT_STATUS_OK, fake_nvme_regs + ANS_BOOT_STATUS);
+}
+
+static void test_t8132_nvmmu_window_selection(void)
+{
+	const struct apple_nvme_hw *t8132_hw = hw_for_compatible("apple,t8132-nvme-ans2");
+	const struct apple_nvme_hw *t8140_hw = hw_for_compatible("apple,t8140-nvme-ans2");
+	const struct apple_nvme_hw *t8142_hw = hw_for_compatible("apple,t8142-nvme-ans2");
+	struct apple_nvme_priv priv;
+	struct udevice dev = {
+		.name = "nvme@4c5cc0000",
+		.priv = &priv,
+	};
+
+	assert(t8132_hw && t8140_hw && t8142_hw);
+	assert(t8132_hw->post_m4 && t8140_hw->post_m4 && t8142_hw->post_m4);
+	assert(t8132_hw->max_ns_id == 1 && t8140_hw->max_ns_id == 1 &&
+	       t8142_hw->max_ns_id == 1);
+
+	/* 1. Upstream T8132 two-range layout ("nvme" + "ans"): NVMMU uses "nvme". */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = 0x60000;
+	mock_nvmmu_ptr = NULL;
+	mock_reg2_addr = FDT_ADDR_T_NONE;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == 0);
+	assert(priv.base == fake_nvme_regs);
+	assert(priv.nvmmu == fake_nvme_regs);
+	assert(priv.asc == fake_asc_regs);
+	assert(readl(fake_nvme_regs + ANS_NVMMU_NUM) == ANS_MAX_QUEUE_DEPTH - 1);
+	assert(readl(fake_nvmmu_regs + ANS_NVMMU_NUM) == 0);
+
+	/* 2. Exact boundary: "nvme" ending right after ANS_NVMMU_TCB_STAT passes. */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = ANS_NVMMU_TCB_STAT + sizeof(u32);
+	mock_nvmmu_ptr = NULL;
+	mock_reg2_addr = FDT_ADDR_T_NONE;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == 0);
+	assert(priv.nvmmu == fake_nvme_regs);
+
+	/* 3. Shipping T8132 three-range layout with wide "nvme": prefers "nvme". */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = 0x40000;
+	mock_nvmmu_ptr = fake_nvmmu_regs;
+	mock_nvmmu_size = 0x60000;
+	mock_reg2_addr = (fdt_addr_t)(uintptr_t)fake_asc_regs;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == 0);
+	assert(priv.nvmmu == fake_nvme_regs);
+	assert(readl(fake_nvme_regs + ANS_NVMMU_NUM) == ANS_MAX_QUEUE_DEPTH - 1);
+
+	/* 4. Short "nvme" (covers LSQ, not NVMMU) + valid "nvmmu": uses "nvmmu". */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = ANS_NVMMU_TCB_STAT;
+	mock_nvmmu_ptr = fake_nvmmu_regs;
+	mock_nvmmu_size = ANS_NVMMU_TCB_STAT + sizeof(u32);
+	mock_reg2_addr = (fdt_addr_t)(uintptr_t)fake_asc_regs;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == 0);
+	assert(priv.nvmmu == fake_nvmmu_regs);
+	assert(readl(fake_nvmmu_regs + ANS_NVMMU_NUM) == ANS_MAX_QUEUE_DEPTH - 1);
+	assert(readl(fake_nvme_regs + ANS_NVMMU_NUM) == 0);
+
+	/* 5. Two-range T8132 with truncated "nvme" (4 bytes short of TCB_STAT): reject. */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = ANS_NVMMU_TCB_STAT;
+	mock_nvmmu_ptr = NULL;
+	mock_reg2_addr = FDT_ADDR_T_NONE;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == -EINVAL);
+	assert(!apple_nvme_adopt_failed);
+
+	/* 6. Mismatched 3-range loader fixup with only 2 names ("nvme", "ans"): reject. */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = 0x40000;
+	mock_nvmmu_ptr = NULL;
+	mock_reg2_addr = (fdt_addr_t)(uintptr_t)fake_asc_regs;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == -EINVAL);
+	assert(!apple_nvme_adopt_failed);
+
+	/* 7. Truncated "nvme" (below LSQ doorbells), "ans", "nvmmu", or unknown size: reject. */
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = ANS_IOSQ_DB;
+	mock_nvmmu_ptr = fake_nvmmu_regs;
+	mock_nvmmu_size = 0x40000;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == -EINVAL);
+
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = 0x60000;
+	mock_asc_size = REG_CPU_CTRL;
+	mock_nvmmu_ptr = NULL;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == -EINVAL);
+
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = 0x60000;
+	mock_nvmmu_ptr = fake_nvmmu_regs;
+	mock_nvmmu_size = ANS_NVMMU_TCB_STAT;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == -EINVAL);
+
+	reset_state();
+	memset(&priv, 0, sizeof(priv));
+	dev.driver_data = (ulong)t8132_hw;
+	mock_nvme_size = FDT_SIZE_T_NONE;
+	mock_nvmmu_ptr = NULL;
+	prepare_live_ans();
+	assert(apple_nvme_probe(&dev) == -EINVAL);
+
+	/* 8. T8140 and T8142 still require a separate "nvmmu" resource. */
+	for (int i = 0; i < 2; i++) {
+		const struct apple_nvme_hw *hw = i == 0 ? t8140_hw : t8142_hw;
+
+		reset_state();
+		memset(&priv, 0, sizeof(priv));
+		dev.driver_data = (ulong)hw;
+		mock_nvme_size = 0x60000;
+		mock_nvmmu_ptr = NULL;
+		prepare_live_ans();
+		assert(apple_nvme_probe(&dev) == -EINVAL);
+
+		reset_state();
+		memset(&priv, 0, sizeof(priv));
+		dev.driver_data = (ulong)hw;
+		mock_nvme_size = 0x30000;
+		mock_nvmmu_ptr = fake_nvmmu_regs;
+		mock_nvmmu_size = 0x60000;
+		prepare_live_ans();
+		assert(apple_nvme_probe(&dev) == 0);
+		assert(priv.nvmmu == fake_nvmmu_regs);
+		assert(readl(fake_nvmmu_regs + ANS_NVMMU_NUM) == ANS_MAX_QUEUE_DEPTH - 1);
+	}
+}
+
 int main(void)
 {
 	test_shmem_unaligned_and_overflow();
 	test_boot_error_cleanup();
 	test_wake_rtkit_init_cleanup();
 	test_probe_nvme_init_failure_cleanup();
+	test_t8132_nvmmu_window_selection();
 	return 0;
 }
 """

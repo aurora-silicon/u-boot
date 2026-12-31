@@ -252,6 +252,9 @@ class Uboot:
         self.env = dict(env)
         self.disk = disk
         self.out = []
+        # A quiet boot: text goes to serial only until something ends it.
+        self.quiet = True
+        self.shown = []
         self.loaded = None
         self.scans = []
 
@@ -303,6 +306,11 @@ class Uboot:
         cmd, args = argv[0], argv[1:]
         if cmd == 'echo':
             self.out.append(' '.join(args))
+            if not self.quiet:
+                self.shown.append(' '.join(args))
+            return 0
+        if cmd == 'aurora_show_text':
+            self.quiet = False
             return 0
         if cmd == 'run':
             for name in args:
@@ -391,6 +399,10 @@ def check_failed(late_init, uboot, booted):
                'other installations are not tried' in line
                for line in uboot.out), uboot.out
     assert not any(line.startswith('Unknown command') for line in uboot.out)
+    # The user can read it on the display, not only on a serial cable.
+    assert any(line.startswith('AURORA_UBOOT_BOOT_FAIL:')
+               for line in uboot.shown), uboot.shown
+    assert any('Turn the Mac off' in line for line in uboot.shown), uboot.shown
     if late_init.bootdelay == -2:
         assert booted == ('reset',), uboot.out
     else:
@@ -429,6 +441,7 @@ def test_single_install(late_init, esp_binary):
     uboot, booted = boot(late_init, esp_binary, OS_A,
                          [f'{OS_A}:ERLV', f'{ROOT}:R'])
     assert booted == ('bootefi', 1, LOADER), uboot.out
+    assert uboot.quiet, 'a good boot must not show text'
 
 
 def test_j616s_stage2_stub_beside_its_install(late_init, esp_binary):
@@ -485,6 +498,39 @@ def test_every_policy_command_parses(late_init):
             parse_list(tokenize(value), 0, ())
     assert 'bootflow' not in env['bootcmd']
     assert 'distro' not in env['bootcmd']
+
+
+def enforced_env():
+    """The boot commands of the enforce policy, from board.c."""
+    source = (REPO / 'arch/arm/mach-apple/board.c').read_text()
+    start = source.index('enforced_env[][2] = {')
+    table = source[start:source.index('\n};\n', start)]
+    env = {}
+    for name, value in re.findall(r'\{ "(\w+)",((?:\s*"(?:[^"\\]|\\.)*")+) \}',
+                                  table):
+        parts = re.findall(r'"((?:[^"\\]|\\.)*)"', value)
+        env[name] = ''.join(parts).replace('\\"', '"')
+    return env
+
+
+@pytest.mark.parametrize('command, loader', [
+    ('aurora_secure_boot', False), ('aurora_secure_boot', True),
+    ('aurora_secure_nokeys', False)])
+def test_enforced_boot_shows_why_it_resets(command, loader):
+    env = enforced_env()
+    env.update({'fw_dev_part': '0:1', 'kernel_addr_r': '0x10000000',
+                'fdtcontroladdr': '0x30000000',
+                'bootcmd': f'run {command}; reset'})
+    uboot = Uboot(env, {1: {LOADER} if loader else set()})
+    booted = uboot.autoboot()
+    if loader:
+        assert booted == ('bootefi', 1, LOADER), uboot.out
+        assert uboot.quiet, 'a good boot must not show text'
+        return
+    assert booted == ('reset',), uboot.out
+    assert not any(line.startswith('Unknown command') for line in uboot.out)
+    assert any(line.startswith('AURORA_UBOOT_SECURE_FAIL:')
+               for line in uboot.shown), uboot.shown
 
 
 @pytest.mark.parametrize('name', sorted(apple_configs()))

@@ -19,6 +19,7 @@
 #include <nvme.h>
 #include <part.h>
 #include <time.h>
+#include <video_console.h>
 #include <linux/build_bug.h>
 #include <linux/ioport.h>
 #include <linux/delay.h>
@@ -1880,6 +1881,21 @@ static bool apple_seed_has_pk(void)
 }
 
 /*
+ * A quiet boot keeps text off the display and drops it.  The boot policy runs
+ * this once nothing can start any more, so that the user can read why.
+ */
+static int do_aurora_show_text(struct cmd_tbl *cmdtp, int flag, int argc,
+			       char *const argv[])
+{
+	vidconsole_quiet_boot_end(true);
+
+	return CMD_RET_SUCCESS;
+}
+
+U_BOOT_CMD(aurora_show_text, 1, 0, do_aurora_show_text,
+	   "end a quiet boot: show text on the display", "");
+
+/*
  * The only boot under the enforce policy: the removable-media EFI path of
  * the internal ESP, which on the secure path is a signed UKI, started with
  * UEFI Secure Boot in force. Anything else, or a return, resets.
@@ -1890,9 +1906,11 @@ static const char * const enforced_env[][2] = {
 	  "if test -n \"${fw_dev_part}\"; then "
 	  "load nvme ${fw_dev_part} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI && "
 	  "bootefi ${kernel_addr_r} ${fdtcontroladdr}; fi; "
+	  "aurora_show_text; "
 	  "echo AURORA_UBOOT_SECURE_FAIL: no verified EFI application started; "
 	  "sleep 10; reset" },
 	{ "aurora_secure_nokeys",
+	  "aurora_show_text; "
 	  "echo AURORA_UBOOT_SECURE_FAIL: aura enforces, but this U-Boot "
 	  "carries no Secure Boot keys; sleep 10; reset" },
 };
@@ -1950,6 +1968,7 @@ static void apple_enforced_late_init(void)
 #endif
 
 #define AURORA_BOOT_FAIL \
+	"aurora_show_text; " \
 	"echo \"AURORA_UBOOT_BOOT_FAIL: nothing on the ESP of this installation " \
 	"(${fw_dev_part}) started; other installations are not tried\"; " \
 	"run aurora_rescue"

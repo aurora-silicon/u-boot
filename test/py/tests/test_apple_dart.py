@@ -8,7 +8,7 @@ def test_apple_dart_bounds_and_lifetimes(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     src = (repo / 'drivers/iommu/apple_dart.c').read_text()
     start = src.index('#define DART_PARAMS2')
-    end = src.index('static const struct udevice_id apple_dart_ids[]')
+    end = src.index('U_BOOT_DRIVER(apple_dart)')
     production = src[start:end]
 
     harness = r'''
@@ -54,10 +54,15 @@ struct lmb {
     phys_size_t size;
 };
 
+struct udevice_id {
+    const char *compatible;
+};
+
 struct udevice {
     void *priv;
     void *driver;
     const char *compat;
+    const char *fallback;
     bool active;
 };
 
@@ -73,7 +78,8 @@ static void *dev_get_priv(struct udevice *dev) { return dev->priv; }
 static bool device_active(struct udevice *dev) { return dev->active; }
 static bool device_is_compatible(struct udevice *dev, const char *compat)
 {
-    return dev->compat && strcmp(dev->compat, compat) == 0;
+    return !strcmp(dev->compat, compat) ||
+           (dev->fallback && !strcmp(dev->fallback, compat));
 }
 
 #define dev_err(dev, fmt, ...) ((void)(dev))
@@ -377,19 +383,20 @@ static void test_probe_error_cleanup(void)
     assert(priv.l1 == NULL && priv.l2 == NULL);
 }
 
-static void test_map_unmap_bounds(void)
+static void test_map_unmap_bounds(const char *compat, int shift)
 {
     struct apple_dart_priv priv;
     struct udevice dev = {
         .priv = &priv,
         .driver = &mock_driver_tag,
-        .compat = "apple,t8103-dart",
+        .compat = compat,
         .active = true,
     };
 
     reset_mocks();
     memset(&priv, 0, sizeof(priv));
     assert(apple_dart_probe(&dev) == 0);
+    assert(priv.nttbr == 4 && priv.shift == shift);
     assert(live_allocs == 2 && lmb_active == 1);
 
     /* Zero-size and wraparound map requests must fail before allocating DVA. */
@@ -437,27 +444,46 @@ static void test_map_unmap_bounds(void)
     assert(priv.l1 == NULL && priv.l2 == NULL);
 }
 
-static void test_retain_bypass_remove(void)
+static void test_retain_bypass_remove(const char *compat, const char *fallback)
 {
     struct apple_dart_priv priv;
     struct udevice dev = {
         .priv = &priv,
         .driver = &mock_driver_tag,
-        .compat = "apple,t8110-dart",
+        .compat = compat,
+        .fallback = fallback,
         .active = true,
     };
+
+    const struct udevice_id *id = apple_dart_ids;
+
+    while (id->compatible && !device_is_compatible(&dev, id->compatible))
+        id++;
+    assert(id->compatible);
 
     reset_mocks();
     memset(&priv, 0, sizeof(priv));
     mmio_regs[DART_T8110_PARAMS4 / 4] = 8;
+    for (int sid = 0; sid < 8; sid++)
+        mmio_regs[DART_T8110_TTBR_BASE / 4 + sid] = DART_T8110_TTBR_VALID;
     mmio_regs[DART_PARAMS2 / 4] = DART_PARAMS2_BYPASS_SUPPORT;
     assert(apple_dart_probe(&dev) == 0);
+    assert(priv.nsid == 8 && priv.nttbr == 1 && priv.shift == 4);
     assert(priv.bypass == 1 && live_allocs == 0 && lmb_active == 1);
     assert(mmio_regs[DART_T8110_SID_ENABLE_BASE / 4] == ~0U);
     assert(apple_dart_retain_bypass(&dev) == 0);
+    assert(priv.retain_bypass);
+    apple_dart_release_bypass(&dev);
+    assert(!priv.retain_bypass);
+    assert(apple_dart_retain_session(&dev) == 0);
     mmio_tcr_writes = 0;
     mmio_ttbr_writes = 0;
     assert(apple_dart_remove(&dev) == 0);
+    for (int sid = 0; sid < priv.nsid; sid++) {
+        assert(mmio_regs[DART_T8110_TCR_BASE / 4 + sid] ==
+               (DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_BYPASS_DAPF));
+        assert(!mmio_regs[DART_T8110_TTBR_BASE / 4 + sid]);
+    }
     assert(mmio_tcr_writes == 0 && mmio_ttbr_writes == 0);
     assert(live_allocs == 0 && lmb_active == 0);
 }
@@ -709,8 +735,11 @@ int main(void)
 {
     test_t8110_nsid_validation();
     test_probe_error_cleanup();
-    test_map_unmap_bounds();
-    test_retain_bypass_remove();
+    test_map_unmap_bounds("apple,t8103-dart", 0);
+    test_map_unmap_bounds("apple,t6000-dart", 4);
+    test_retain_bypass_remove("apple,t8110-dart", NULL);
+    test_retain_bypass_remove("apple,t8132-dart", "apple,t8110-dart");
+    test_retain_bypass_remove("apple,t8132-dart", NULL);
     test_v24_bypass_fallback_and_four_level();
     test_params3_asymmetric_and_bypass_width();
     test_four_level_iommu_ops_and_rollback();

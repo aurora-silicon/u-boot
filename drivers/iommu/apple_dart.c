@@ -466,13 +466,16 @@ static int apple_dart_probe(struct udevice *dev)
 	int ntte, nl1, nl2;
 	int ret, sid, i;
 	u32 params2, params3, params4;
+	bool t8110_layout;
 
 	priv->dev = dev;
 	priv->base = dev_read_addr_ptr(dev);
 	if (!priv->base)
 		return -EINVAL;
 
-	if (device_is_compatible(dev, "apple,t8110-dart")) {
+	t8110_layout = device_is_compatible(dev, "apple,t8110-dart") ||
+		       device_is_compatible(dev, "apple,t8132-dart");
+	if (t8110_layout) {
 		/*
 		 * A DART the firmware locked (e.g. the display DARTs) keeps
 		 * translation tables the firmware depends on and ignores or
@@ -523,8 +526,7 @@ static int apple_dart_probe(struct udevice *dev)
 		priv->flush_tlb = apple_dart_t8020_flush_tlb;
 	}
 
-	if (device_is_compatible(dev, "apple,t6000-dart") ||
-	    device_is_compatible(dev, "apple,t8110-dart"))
+	if (t8110_layout || device_is_compatible(dev, "apple,t6000-dart"))
 		priv->shift = 4;
 
 	priv->dvabase = DART_PAGE_SIZE;
@@ -827,6 +829,7 @@ static const struct udevice_id apple_dart_ids[] = {
 	{ .compatible = "apple,t8103-dart" },
 	{ .compatible = "apple,t6000-dart" },
 	{ .compatible = "apple,t8110-dart" },
+	{ .compatible = "apple,t8132-dart" },
 	{ /* sentinel */ }
 };
 

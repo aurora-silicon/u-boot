@@ -2208,6 +2208,9 @@ static bool apple_mtp_keyboard_enabled(void)
 {
 	ofnode node;
 
+	if (ofnode_valid(apple_mtp_scm_node()))
+		return true;
+
 	ofnode_for_each_compatible_node(node, "apple,mtp")
 		if (ofnode_is_enabled(node) &&
 		    apple_rtkit_helper_allowed(node) &&
@@ -2306,6 +2309,9 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 		if (ret)
 			printf("RTKit helper OS handoff fixup failed (%d); continuing\n",
 			       ret);
+		ret = apple_mtp_scm_fdt_fixup(blob);
+		if (ret)
+			return ret;
 	}
 	if (IS_ENABLED(CONFIG_APPLE_J713_FDT) && imported) {
 		ret = apple_j713_complete_fdt(blob);

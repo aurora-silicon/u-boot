@@ -950,6 +950,8 @@ static bool ofnode_valid(ofnode n) { return n > 0; }
 static bool ofnode_is_enabled(ofnode n) { return n == 1 && mtp_enabled; }
 static bool apple_rtkit_helper_allowed(ofnode n) { return n == 1 && mtp_allowed; }
 static ofnode apple_mtp_input(ofnode n) { return (n == 1 && input_valid) ? 2 : 0; }
+static ofnode scm;
+static ofnode apple_mtp_scm_node(void) { return scm; }
 
 #define ofnode_for_each_compatible_node(node, compat) \
     for ((node) = (mtp_present && !strcmp((compat), "apple,mtp")) ? 1 : 0; \
@@ -976,9 +978,11 @@ int main(void)
     mtp_present = true; mtp_enabled = true; mtp_allowed = true; input_valid = false;
     assert(!apple_mtp_keyboard_enabled());
 
-    /* No apple,mtp node at all (e.g. T8152) -> false. */
+    /* No apple,mtp node at all -> false, unless the MTP is the transport (T8152). */
     mtp_present = false; mtp_enabled = true; mtp_allowed = true; input_valid = true;
     assert(!apple_mtp_keyboard_enabled());
+    scm = 3;
+    assert(apple_mtp_keyboard_enabled());
 
     return 0;
 }

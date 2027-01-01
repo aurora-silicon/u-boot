@@ -54,6 +54,7 @@
 
 #define APPLE_RTKIT_OSLOG_TYPE GENMASK_ULL(63, 56)
 #define APPLE_RTKIT_OSLOG_BUFFER_REQUEST 1
+#define APPLE_RTKIT_OSLOG_LOG 2
 #define APPLE_RTKIT_OSLOG_SIZE GENMASK_ULL(55, 36)
 #define APPLE_RTKIT_OSLOG_IOVA GENMASK_ULL(35, 0)
 
@@ -81,6 +82,10 @@ struct apple_rtkit {
 
 	int iop_pwr;
 	int ap_pwr;
+
+	/* The one application endpoint this client uses, see apple_rtkit_set_app(). */
+	int app_ep;
+	apple_rtkit_app_rx app_rx;
 };
 
 struct apple_rtkit *apple_rtkit_init(struct mbox_chan *chan, void *cookie,
@@ -271,6 +276,13 @@ int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout)
 			if (ret < 0)
 				return ret;
 			return 0;
+		} else if (msgtype == APPLE_RTKIT_OSLOG_LOG && rtk->app_rx) {
+			/*
+			 * Firmware holds its next counter, and later refuses an
+			 * AP power notice, until this one is echoed. The OS that
+			 * takes the session over would inherit that debt.
+			 */
+			return mbox_send(rtk->chan, &msg);
 		} else {
 			/* Ignore */
 			return 0;
@@ -303,6 +315,11 @@ int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout)
 	if (endpoint == APPLE_RTKIT_EP_DEBUG ||
 	    endpoint == APPLE_RTKIT_EP_TRACEKIT)
 		return 0;
+
+	if (rtk->app_rx && endpoint == rtk->app_ep) {
+		rtk->app_rx(rtk->cookie, msg.msg0);
+		return 0;
+	}
 
 	if (endpoint != APPLE_RTKIT_EP_MGMT) {
 		printf("%s: unexpected endpoint %d\n", __func__, endpoint);
@@ -605,6 +622,31 @@ int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate)
 
 	return apple_rtkit_wait_pwr(rtk, &rtk->ap_pwr, pwrstate,
 				    APPLE_RTKIT_PWR_TIMEOUT_US);
+}
+
+void apple_rtkit_set_app(struct apple_rtkit *rtk, int endpoint, apple_rtkit_app_rx rx)
+{
+	rtk->app_ep = endpoint;
+	rtk->app_rx = rx;
+}
+
+int apple_rtkit_start_app(struct apple_rtkit *rtk)
+{
+	struct apple_mbox_msg msg = {
+		.msg0 = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_STARTEP) |
+			FIELD_PREP(APPLE_RTKIT_MGMT_STARTEP_EP, rtk->app_ep) |
+			APPLE_RTKIT_MGMT_STARTEP_FLAG,
+		.msg1 = APPLE_RTKIT_EP_MGMT,
+	};
+
+	return mbox_send(rtk->chan, &msg);
+}
+
+int apple_rtkit_send_app(struct apple_rtkit *rtk, u64 message)
+{
+	struct apple_mbox_msg msg = { .msg0 = message, .msg1 = rtk->app_ep };
+
+	return mbox_send(rtk->chan, &msg);
 }
 
 int apple_rtkit_boot_retained_mtp(struct apple_rtkit *rtk)

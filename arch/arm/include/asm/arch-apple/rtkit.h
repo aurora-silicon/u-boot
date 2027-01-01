@@ -21,6 +21,9 @@ typedef int (*apple_rtkit_shmem_setup)(void *cookie,
 typedef void (*apple_rtkit_shmem_destroy)(void *cookie,
 					  struct apple_rtkit_buffer *buf);
 
+/* A message on the application endpoint, from within apple_rtkit_poll(). */
+typedef void (*apple_rtkit_app_rx)(void *cookie, u64 message);
+
 #include <dm/ofnode.h>
 
 struct apple_rtkit;
@@ -36,6 +39,14 @@ int apple_rtkit_boot(struct apple_rtkit *rtk);
 int apple_rtkit_boot_retained_mtp(struct apple_rtkit *rtk);
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, int pwrstate);
 int apple_rtkit_poll(struct apple_rtkit *rtk, ulong timeout);
+/*
+ * Take the messages of one application endpoint. Set it before boot: the
+ * session then also echoes OSLog counters, as an OS that inherits it expects.
+ * Start the endpoint after boot.
+ */
+void apple_rtkit_set_app(struct apple_rtkit *rtk, int endpoint, apple_rtkit_app_rx rx);
+int apple_rtkit_start_app(struct apple_rtkit *rtk);
+int apple_rtkit_send_app(struct apple_rtkit *rtk, u64 message);
 int apple_rtkit_shutdown(struct apple_rtkit *rtk, int pwrstate);
 
 int apple_rtkit_helper_poll(struct udevice *dev, ulong timeout);
@@ -57,6 +68,16 @@ bool apple_rtkit_helper_retained(ofnode node);
 static inline bool apple_rtkit_helper_retained(ofnode node) { return false; }
 static inline bool apple_rtkit_helper_keeps_running(ofnode node) { return false; }
 static inline bool apple_rtkit_helper_any_keeps_running(void) { return false; }
+#endif
+/* The SCMMailbox keyboard (T8152), which has no helper node. */
+#if IS_ENABLED(CONFIG_APPLE_MTP_KEYB)
+ofnode apple_mtp_scm_node(void);
+int apple_mtp_scm_start(void);
+/* An error means that the OS must not be started with this device tree. */
+int apple_mtp_scm_fdt_fixup(void *blob);
+#else
+static inline ofnode apple_mtp_scm_node(void) { return ofnode_null(); }
+static inline int apple_mtp_scm_fdt_fixup(void *blob) { return 0; }
 #endif
 /* Describe a helper the OS must adopt while it runs (OS device tree fixup). */
 int apple_rtkit_helper_fdt_fixup(void *blob);

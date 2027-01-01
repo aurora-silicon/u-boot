@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <time.h>
 #include <vsprintf.h>
+#include <dm/device-internal.h>
 #include <dm/device_compat.h>
 #include <dm/ofnode.h>
 #include <linux/bitops.h>
@@ -65,6 +66,16 @@
  */
 #define TPS_ATTACH_POLL_MS	10
 #define TPS_ATTACH_MS		500
+/*
+ * From the first sight of a partner to the start of the PHY, on ports where
+ * the attach resets the eUSB2 repeater behind the PHY. No register is known to
+ * tell when the repeater is ready. After a plug Linux waits 500 ms before it
+ * sets the role that starts the PHY (CD321X_DEBOUNCE_DELAY_MS in its
+ * drivers/usb/typec/tipd/apple.c). On a J575c
+ * a start 2 ms after the wake found no device and one after 3 s did, and the
+ * power status still changed 382 ms after the wake. So: twice Linux's time.
+ */
+#define TPS_SETTLE_MS		1000
 /* From a cold reset to the application firmware: about 350 ms on a J873g */
 #define TPS_RESET_POLL_MS	10
 #define TPS_RESET_MS		3000
@@ -73,6 +84,8 @@ struct sn201202x_priv {
 	u8 sid;
 	bool woken;	/* taken to S0 here */
 	bool resetting;	/* cold reset sent, not seen to end */
+	bool attached;	/* a partner was there at the last look */
+	ulong attach_ms;	/* when it was first seen */
 };
 
 /*
@@ -313,6 +326,68 @@ int apple_sn201202x_host_power(struct udevice *dev)
 		sn201202x_mark(dev, MARK_FAIL);
 
 	return ret;
+}
+
+/* As sn201202x_plug(), and keep since when the partner is there */
+static int sn201202x_look(struct udevice *dev)
+{
+	struct sn201202x_priv *priv = dev_get_priv(dev);
+	int ret = sn201202x_plug(dev);
+
+	if (ret > 0 && !priv->attached)
+		priv->attach_ms = get_timer(0);
+	priv->attached = ret > 0;
+
+	return ret;
+}
+
+/*
+ * Wake all controllers on the bus of this one, so that their partners settle
+ * at the same time. One that fails here is tried again for its own port.
+ */
+static void sn201202x_wake_all(struct udevice *bus)
+{
+	struct udevice *dev;
+	u8 mode[4];
+
+	device_foreach_child(dev, bus) {
+		if (device_is_compatible(dev, "apple,sn201202x") &&
+		    !device_probe(dev) && !sn201202x_wake(dev, mode))
+			sn201202x_look(dev);
+	}
+}
+
+int apple_sn201202x_host_attach(struct udevice *dev)
+{
+	struct sn201202x_priv *priv = dev_get_priv(dev);
+	static bool started;
+	static ulong start;
+	ulong settled;
+	int ret;
+
+	if (!started) {
+		started = true;
+		sn201202x_wake_all(dev->parent);
+		start = get_timer(0);
+	}
+	ret = apple_sn201202x_host_power(dev);
+	if (ret < 0)
+		return ret;
+	for (;;) {
+		ret = sn201202x_look(dev);
+		if (ret < 0)
+			return ret;
+		if (ret)
+			break;
+		if (get_timer(start) >= TPS_ATTACH_MS)
+			return APPLE_SN201202X_EMPTY;
+		mdelay(TPS_ATTACH_POLL_MS);
+	}
+	settled = get_timer(priv->attach_ms);
+	if (settled < TPS_SETTLE_MS)
+		mdelay(TPS_SETTLE_MS - settled);
+
+	return APPLE_SN201202X_ATTACHED;
 }
 
 int apple_sn201202x_host_power_off(struct udevice *dev)

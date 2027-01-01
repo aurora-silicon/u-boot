@@ -97,7 +97,12 @@
 #define  USB2PHY_SIG_VBUSDET_FORCE_EN	BIT(1)
 #define  USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL BIT(2)
 #define  USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
-#define  USB2PHY_SIG_HOST		(7 << 12)
+#define  USB2PHY_SIG_HOST_0		BIT(12)
+#define  USB2PHY_SIG_HOST_1		BIT(13)
+#define  USB2PHY_SIG_HOST_2		BIT(14)
+#define  USB2PHY_SIG_HOST		(USB2PHY_SIG_HOST_0 | \
+					 USB2PHY_SIG_HOST_1 | \
+					 USB2PHY_SIG_HOST_2)
 #define  USB2PHY_SIG_HOST_T8132		GENMASK(6, 4)
 #define USB2PHY_CFG0			0x10
 #define USB2PHY_CFG1			0x14
@@ -106,7 +111,7 @@
 #define  USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
 #define  USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
 
-/* USB2 event block (T8152: its own register range) */
+/* USB2 event block (T8152 and T6040: its own register range) */
 #define USB2EVT_CTL			0x00
 #define  USB2EVT_CTL_EVT_EN		BIT(0)
 #define  USB2EVT_CTL_LOAD_CNT		BIT(3)
@@ -128,7 +133,8 @@ struct apple_atcphy_priv {
 	void __iomem *core;
 	void __iomem *pipehandler;
 	void __iomem *usb2phy;
-	void __iomem *usb2evt;		/* T8152 */
+	void __iomem *usb2evt;		/* T8152, T6040 */
+	fdt_size_t usb2phy_size;	/* T6040 */
 	void __iomem *usb2phy_reg;
 	fdt_size_t usb2phy_reg_size;
 	bool powered;		/* May be powered; false only after full shutdown */
@@ -653,6 +659,160 @@ U_BOOT_DRIVER(apple_atcphy_reset) = {
 };
 
 /*
+ * M4 Pro and M4 Max (T6040, T6041). The USB2 registers are those of the older
+ * PHYs, but the host role is not: SIG[14:12] and the forced VBUSVLDEXT stay
+ * clear, where T8132 sets SIG[6:4]. The event block is a bank of its own.
+ * The sequences follow Linux's drivers/phy/apple/t6040-usb2.c.
+ *
+ * Every field is read back before DWC3 leaves its reset, so that nothing
+ * touches a controller that may not be there: the port then stays unused.
+ */
+static int atcphy_t6040_stop(struct apple_atcphy_priv *priv)
+{
+	const u32 aon_mask = PIPEHANDLER_AON_GEN_DWC3_RESET_N |
+			     PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN;
+	const u32 ctl_mask = USB2PHY_CTL_PORT_RESET | USB2PHY_CTL_SIDDQ |
+			     USB2PHY_CTL_RESET;
+	const u32 gates = USB2PHY_MISCTUNE_APBCLK_GATE_OFF |
+			  USB2PHY_MISCTUNE_REFCLK_GATE_OFF;
+	u32 aon, ctl, mode, tune;
+
+	atcphy_dwc3_reset_assert(priv);
+
+	ctl = readl(priv->usb2phy + USB2PHY_CTL);
+	if (ctl == ~0U)
+		return -EIO;
+	if (!(ctl & USB2PHY_CTL_PORT_RESET)) {
+		set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+		mdelay(5);
+	}
+	mask32(priv->usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_ISOLATION);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	set32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+	set32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	udelay(1);
+
+	aon = readl(priv->pipehandler + PIPEHANDLER_AON_GEN);
+	ctl = readl(priv->usb2phy + USB2PHY_CTL);
+	mode = readl(priv->usb2phy + USB2PHY_USBCTL);
+	tune = readl(priv->usb2phy + USB2PHY_MISCTUNE);
+	if (aon == ~0U || ctl == ~0U || mode == ~0U || tune == ~0U ||
+	    (aon & aon_mask) != PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN ||
+	    (ctl & ctl_mask) != ctl_mask ||
+	    (mode & USB2PHY_USBCTL_USB_MODE) != USB2PHY_USBCTL_ISOLATION ||
+	    (tune & gates) != gates)
+		return -EIO;
+
+	return 0;
+}
+
+static bool atcphy_t6040_usb2_runs(struct apple_atcphy_priv *priv)
+{
+	const u32 ctl_mask = USB2PHY_CTL_RESET | USB2PHY_CTL_PORT_RESET |
+			     USB2PHY_CTL_APB_RESET_N | USB2PHY_CTL_SIDDQ;
+	const u32 sig_mask = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+			     USB2PHY_SIG_VBUSDET_FORCE_EN |
+			     USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL |
+			     USB2PHY_SIG_VBUSVLDEXT_FORCE_EN;
+	const u32 gates = USB2PHY_MISCTUNE_APBCLK_GATE_OFF |
+			  USB2PHY_MISCTUNE_REFCLK_GATE_OFF;
+	u32 ctl = readl(priv->usb2phy + USB2PHY_CTL);
+	u32 sig = readl(priv->usb2phy + USB2PHY_SIG);
+	u32 tune = readl(priv->usb2phy + USB2PHY_MISCTUNE);
+	u32 mode = readl(priv->usb2phy + USB2PHY_USBCTL);
+	u32 evt = readl(priv->usb2evt + USB2EVT_CTL);
+
+	if (ctl == ~0U || sig == ~0U || tune == ~0U || mode == ~0U || evt == ~0U)
+		return false;
+
+	return (ctl & ctl_mask) == USB2PHY_CTL_APB_RESET_N &&
+	       (sig & sig_mask) ==
+	       (USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN) &&
+	       !(tune & gates) &&
+	       (mode & USB2PHY_USBCTL_USB_MODE) == USB2PHY_USBCTL_RUN &&
+	       (evt & USB2EVT_CTL_EVT_EN);
+}
+
+static int atcphy_t6040_start(struct udevice *dev)
+{
+	struct apple_atcphy_priv *priv = dev_get_priv(dev);
+	const u32 aon_mask = PIPEHANDLER_AON_GEN_DWC3_RESET_N |
+			     PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN;
+	u32 aon, status;
+	int ret;
+
+	atcphy_setup_pipehandler_dummy(priv);
+
+	/*
+	 * Keep the five signal mutations separate, matching Linux's
+	 * t6040_usb2_on_locked() before applying the USB2 tunables.
+	 */
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST_2);
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST_1);
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST_0);
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_VBUSDET_FORCE_VAL);
+	set32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_VBUSDET_FORCE_EN);
+
+	ret = atcphy_apply_tunable(dev, priv->usb2phy, priv->usb2phy_size,
+				   "apple,tunable-usb2-default");
+	if (ret && ret != -ENOENT) {
+		dev_err(dev, "invalid apple,tunable-usb2-default (%d)\n", ret);
+		return ret;
+	}
+	ret = atcphy_apply_tunable(dev, priv->usb2phy, priv->usb2phy_size,
+				   "apple,tunable-usb2-host");
+	if (ret == -ENOENT) {
+		clear32(priv->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+	} else if (ret) {
+		dev_err(dev, "invalid apple,tunable-usb2-host (%d)\n", ret);
+		return ret;
+	}
+	/* Forced VBUS valid belongs only to the device role. */
+	clear32(priv->usb2phy + USB2PHY_SIG,
+		USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL |
+		USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
+	mdelay(10);
+
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	udelay(10);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	clear32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	set32(priv->usb2evt + USB2EVT_CTL,
+	      USB2EVT_CTL_LOAD_CNT | USB2EVT_CTL_EVT_EN);
+	set32(priv->usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	clear32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+	clear32(priv->usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+
+	udelay(30);
+	status = readl(priv->usb2evt + USB2EVT_UTMI_CNT);
+	if (status == ~0U) {
+		dev_err(dev, "USB2 event bank did not answer, port left unused\n");
+		return -EIO;
+	}
+
+	mdelay(5);
+	mask32(priv->usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_RUN);
+
+	if (!atcphy_t6040_usb2_runs(priv)) {
+		dev_err(dev, "USB2 PHY did not start, port left unused\n");
+		return -EIO;
+	}
+
+	atcphy_dwc3_reset_deassert(priv);
+	aon = readl(priv->pipehandler + PIPEHANDLER_AON_GEN);
+	if (aon == ~0U ||
+	    (aon & aon_mask) != PIPEHANDLER_AON_GEN_DWC3_RESET_N) {
+		dev_err(dev, "DWC3 did not leave reset, port left unused\n");
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/*
  * On direct Type-C ports the USB2 and PIPE banks are independent of
  * SuperSpeed common power. Keep the common block and lane routing intact.
  * See Linux drivers/phy/apple/atc.c, atcphy_setup_pipehandler() and
@@ -661,6 +821,9 @@ U_BOOT_DRIVER(apple_atcphy_reset) = {
 static int apple_usb2_assert(struct reset_ctl *rst)
 {
 	struct apple_atcphy_priv *priv = dev_get_priv(rst->dev);
+
+	if (priv->usb2evt)
+		return atcphy_t6040_stop(priv);
 
 	atcphy_dwc3_reset_assert(priv);
 	atcphy_usb2_power_off(priv);
@@ -672,6 +835,9 @@ static int apple_usb2_deassert(struct reset_ctl *rst)
 {
 	struct apple_atcphy_priv *priv = dev_get_priv(rst->dev);
 	int ret;
+
+	if (priv->usb2evt)
+		return atcphy_t6040_start(rst->dev);
 
 	set32(priv->pipehandler + PIPEHANDLER_USB2_CONFIG,
 	      PIPEHANDLER_USB2_CONFIG_EN);
@@ -692,9 +858,22 @@ static const struct reset_ops apple_usb2_reset_ops = {
 	.rst_deassert = apple_usb2_deassert,
 };
 
+static int apple_usb2_bind(struct udevice *dev)
+{
+	/*
+	 * The M3 Ultra's PHY also carries the T6040 compatible, but its
+	 * controllers use another driver. Leave those ports as they are.
+	 */
+	if (device_is_compatible(dev, "apple,t6032-atcphy"))
+		return -ENODEV;
+
+	return 0;
+}
+
 static int apple_usb2_probe(struct udevice *dev)
 {
 	struct apple_atcphy_priv *priv = dev_get_priv(dev);
+	bool t6040 = device_is_compatible(dev, "apple,t6040-atcphy");
 	struct udevice *child;
 	fdt_size_t size;
 
@@ -703,10 +882,19 @@ static int apple_usb2_probe(struct udevice *dev)
 	    size < PIPEHANDLER_USB2_CONFIG + sizeof(u32))
 		return -EINVAL;
 
-	priv->usb2phy = dev_read_addr_size_name_ptr(dev, "usb2phy", &size);
+	priv->usb2phy = dev_read_addr_size_name_ptr(dev, t6040 ? "bank0" : "usb2phy",
+						    &size);
 	if (!priv->usb2phy || !IS_ALIGNED((uintptr_t)priv->usb2phy, sizeof(u32)) ||
 	    size < USB2PHY_MISCTUNE + sizeof(u32))
 		return -EINVAL;
+
+	if (t6040) {
+		priv->usb2phy_size = size;
+		priv->usb2evt = dev_read_addr_size_name_ptr(dev, "bank1", &size);
+		if (!priv->usb2evt || !IS_ALIGNED((uintptr_t)priv->usb2evt, sizeof(u32)) ||
+		    size < USB2EVT_UTMI_CNT + sizeof(u32))
+			return -EINVAL;
+	}
 
 	return device_bind(dev, &apple_atcphy_driver, "apple-atcphy", NULL,
 			   dev_ofnode(dev), &child);
@@ -714,6 +902,7 @@ static int apple_usb2_probe(struct udevice *dev)
 
 static const struct udevice_id apple_usb2_phy_ids[] = {
 	{ .compatible = "apple,t8132-atcphy" },
+	{ .compatible = "apple,t6040-atcphy" },
 	{ }
 };
 
@@ -722,6 +911,7 @@ U_BOOT_DRIVER(apple_usb2_reset) = {
 	.id = UCLASS_RESET,
 	.of_match = apple_usb2_phy_ids,
 	.ops = &apple_usb2_reset_ops,
+	.bind = apple_usb2_bind,
 	.probe = apple_usb2_probe,
 	.priv_auto = sizeof(struct apple_atcphy_priv),
 	/* The host still needs its PHY and reset during the first remove pass. */

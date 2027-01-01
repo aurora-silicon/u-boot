@@ -4,7 +4,8 @@ from pathlib import Path
 import subprocess
 
 
-def test_apple_usb2(tmp_path):
+def usb2_harness():
+    """The reset provider's own code, on memory-backed registers."""
     src = (Path(__file__).resolve().parents[3] / 'drivers/phy/phy-apple-atc.c').read_text()
 
     def function(name):
@@ -13,8 +14,10 @@ def test_apple_usb2(tmp_path):
 
     harness = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 typedef uint32_t u32;
 typedef unsigned long fdt_size_t;
 #define BIT(n) (1U << (n))
@@ -22,27 +25,47 @@ typedef unsigned long fdt_size_t;
 #define FIELD_PREP(mask, val) ((val) << __builtin_ctz(mask))
 #define __iomem
 #define udelay(us) ((void)0)
-#define mdelay(ms) assert(false)
-#define atcphy_apply_tunable(...) (assert(false), 0)
+#define mdelay(ms) (assert(t6040), mdelays++)
+#define atcphy_apply_tunable(dev, regs, size, name) \
+    (assert(t6040 && (size) == 0x4000), apply_tunable(regs, name))
 #define dev_err(...) ((void)0)
 struct udevice { void *priv; };
 struct reset_ctl { struct udevice *dev; };
 #define dev_get_priv(dev) ((dev)->priv)
-#define readl(addr) (*(u32 *)(addr))
+static bool t6040;
+static int mdelays;
+static int apply_tunable(void *regs, const char *name);
+static u32 readl(void *addr);
 static void writel(u32 val, void *addr);
 '''
     harness += src[src.index('/* Core */'):src.index('/* Apply an "apple,tunable-')]
     for fn in ('atcphy_dwc3_reset_assert', 'atcphy_dwc3_reset_deassert',
                'atcphy_usb2_power_off', 'atcphy_usb2_power_on',
-               'atcphy_setup_pipehandler_dummy', 'apple_usb2_assert',
-               'apple_usb2_deassert'):
+               'atcphy_setup_pipehandler_dummy', 'atcphy_t6040_stop',
+               'atcphy_t6040_usb2_runs', 'atcphy_t6040_start',
+               'apple_usb2_assert', 'apple_usb2_deassert'):
         harness += function(fn) + '\n'
 
-    harness += r'''
+    return harness + r'''
 static u32 pipe_regs[18], usb_regs[8];
 #define PIPE(off) pipe_regs[(off) / 4]
 #define USB(off) usb_regs[(off) / 4]
 static int starts;
+'''
+
+
+def run_c(tmp_path, harness):
+    source = tmp_path / 'usb2.c'
+    binary = tmp_path / 'usb2'
+    source.write_text(harness)
+    subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_apple_usb2(tmp_path):
+    run_c(tmp_path, usb2_harness() + r'''
+static int apply_tunable(void *regs, const char *name) { return -ENOENT; }
+static u32 readl(void *addr) { return *(u32 *)addr; }
 
 static void writel(u32 val, void *addr)
 {
@@ -85,12 +108,231 @@ int main(void)
     }
     assert(starts == 2);
 }
-'''
-    source = tmp_path / 'usb2.c'
-    binary = tmp_path / 'usb2'
-    source.write_text(harness)
-    subprocess.run(['cc', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+''')
+
+
+def test_apple_usb2_t6040(tmp_path):
+    """M4 Pro and Max: Linux t6040-usb2 sequence, and DWC3 stays in reset on any fault."""
+    run_c(tmp_path, usb2_harness() + r'''
+static u32 evt_regs[9];
+#define EVT(off) evt_regs[(off) / 4]
+static void *stuck, *gone;
+static u32 stuck_bits;
+static int tunable_error;
+static bool host_tunable, default_seen, evt_status_read;
+static u32 sig_init_writes[5];
+static int sig_init_count;
+
+static int apply_tunable(void *regs, const char *name)
+{
+    assert(regs == usb_regs);
+    if (tunable_error)
+        return tunable_error;
+    if (!strcmp(name, "apple,tunable-usb2-default")) {
+        /* Five separate SIG writes must precede the tunables when the bank answers. */
+        if (!gone) {
+            assert(sig_init_count == 5);
+            assert(sig_init_writes[0] == USB2PHY_SIG_HOST_2);
+            assert(sig_init_writes[1] == USB2PHY_SIG_HOST_1);
+            assert(sig_init_writes[2] == USB2PHY_SIG_HOST_0);
+            assert(sig_init_writes[3] == USB2PHY_SIG_VBUSDET_FORCE_VAL);
+            assert(sig_init_writes[4] == USB2PHY_SIG_VBUSDET_FORCE_EN);
+        }
+        default_seen = true;
+        /* SIG as the J616s has it after this list, see Linux's driver. */
+        writel(0x01c0700f, &USB(USB2PHY_SIG));
+        return 0;
+    }
+    assert(!strcmp(name, "apple,tunable-usb2-host"));
+    if (!host_tunable)
+        return -ENOENT;
+    writel((readl(&USB(USB2PHY_SIG)) & ~0x7003U) | 3U, &USB(USB2PHY_SIG));
+    return 0;
+}
+
+static bool in(void *addr, u32 *bank, size_t size)
+{
+    return (u32 *)addr >= bank && (u32 *)addr < bank + size;
+}
+
+static u32 readl(void *addr)
+{
+    if (addr == &EVT(USB2EVT_UTMI_CNT))
+        evt_status_read = true;
+    if (gone && in(addr, gone, gone == pipe_regs ? 18 : gone == usb_regs ? 8 : 9))
+        return ~0U;
+    return *(u32 *)addr;
+}
+
+static void writel(u32 val, void *addr)
+{
+    u32 cur = *(u32 *)addr;
+    if (addr == &USB(USB2PHY_SIG) && !default_seen && sig_init_count < 5)
+        sig_init_writes[sig_init_count++] = val & ~cur;
+    if (addr == &USB(USB2PHY_USBCTL) && (val & USB2PHY_USBCTL_USB_MODE) == USB2PHY_USBCTL_RUN) {
+        assert(evt_status_read);
+        if (!gone) {
+            assert(!(USB(USB2PHY_SIG) & (USB2PHY_SIG_HOST |
+                                         USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL |
+                                         USB2PHY_SIG_VBUSVLDEXT_FORCE_EN)));
+            assert((USB(USB2PHY_SIG) & (USB2PHY_SIG_VBUSDET_FORCE_VAL |
+                                        USB2PHY_SIG_VBUSDET_FORCE_EN)) ==
+                   (USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN));
+            assert(PIPE(PIPEHANDLER_NONSELECTED_OVERRIDE) & PIPEHANDLER_DUMMY_PHY_EN);
+            assert(PIPE(PIPEHANDLER_MUX_CTRL) ==
+                   (FIELD_PREP(PIPEHANDLER_MUX_CTRL_CLK, PIPEHANDLER_MUX_CTRL_CLK_DUMMY) |
+                    PIPEHANDLER_MUX_CTRL_DATA_DUMMY));
+        }
+        assert(!(PIPE(PIPEHANDLER_AON_GEN) & PIPEHANDLER_AON_GEN_DWC3_RESET_N));
+    }
+    if (gone && in(addr, gone, gone == pipe_regs ? 18 : gone == usb_regs ? 8 : 9))
+        return;
+    if (addr == stuck)
+        val = (val & ~stuck_bits) | (cur & stuck_bits);
+    if (addr == &PIPE(PIPEHANDLER_AON_GEN) &&
+        !(cur & PIPEHANDLER_AON_GEN_DWC3_RESET_N) &&
+        (val & PIPEHANDLER_AON_GEN_DWC3_RESET_N)) {
+        assert((USB(USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE) == USB2PHY_USBCTL_RUN);
+        assert(EVT(USB2EVT_CTL) & USB2EVT_CTL_EVT_EN);
+        starts++;
+    }
+    *(u32 *)addr = val;
+}
+
+static struct apple_atcphy_priv priv = {
+    .pipehandler = pipe_regs, .usb2phy = usb_regs, .usb2evt = evt_regs,
+    .usb2phy_size = 0x4000,
+};
+static struct udevice dev = { .priv = &priv };
+static struct reset_ctl rst = { .dev = &dev };
+
+/* What Stage 2 leaves: the device role running and DWC3 out of reset. */
+static void stage2(void)
+{
+    memset(pipe_regs, 0, sizeof(pipe_regs));
+    memset(usb_regs, 0, sizeof(usb_regs));
+    memset(evt_regs, 0, sizeof(evt_regs));
+    USB(USB2PHY_SIG) = 0x01c10000;
+    USB(USB2PHY_CTL) = 0;
+    USB(USB2PHY_MISCTUNE) = 0x008c0813;
+    USB(USB2PHY_USBCTL) = USB2PHY_USBCTL_RUN;
+    PIPE(PIPEHANDLER_MUX_CTRL) = 0x22;
+    PIPE(PIPEHANDLER_AON_GEN) = PIPEHANDLER_AON_GEN_DWC3_RESET_N;
+    stuck = gone = NULL;
+    starts = tunable_error = mdelays = sig_init_count = 0;
+    default_seen = evt_status_read = false;
+}
+
+static void fails(void *reg, u32 bits, void *bank)
+{
+    stage2();
+    assert(!apple_usb2_assert(&rst));
+    stuck = reg;
+    stuck_bits = bits;
+    gone = bank;
+    sig_init_count = 0;
+    default_seen = evt_status_read = false;
+    assert(apple_usb2_deassert(&rst) == -EIO);
+    assert(!starts);
+}
+
+int main(void)
+{
+    t6040 = true;
+    for (int i = 0; i < 4; i++) {
+        host_tunable = i & 1;
+        stage2();
+        for (int again = 0; again < 2; again++) {
+            assert(!apple_usb2_assert(&rst));
+            assert(PIPE(PIPEHANDLER_AON_GEN) == PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+            assert(USB(USB2PHY_USBCTL) == USB2PHY_USBCTL_ISOLATION);
+            /* Repeated assert skips the 5 ms PORT_RESET delay when already set. */
+            int before = mdelays;
+            assert(!apple_usb2_assert(&rst));
+            assert(mdelays == before);
+            sig_init_count = 0;
+            default_seen = evt_status_read = false;
+            USB(USB2PHY_SIG) = 0x01c10000;
+            assert(!apple_usb2_deassert(&rst));
+            assert(PIPE(PIPEHANDLER_AON_GEN) == PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+        }
+        assert(starts == 2);
+    }
+
+    /* A field that does not take, or a bank that is not there. */
+    fails(&USB(USB2PHY_CTL), USB2PHY_CTL_SIDDQ, NULL);
+    fails(&USB(USB2PHY_CTL), USB2PHY_CTL_APB_RESET_N, NULL);
+    fails(&USB(USB2PHY_USBCTL), USB2PHY_USBCTL_USB_MODE, NULL);
+    fails(&USB(USB2PHY_MISCTUNE), USB2PHY_MISCTUNE_REFCLK_GATE_OFF, NULL);
+    fails(&EVT(USB2EVT_CTL), USB2EVT_CTL_EVT_EN, NULL);
+    fails(NULL, 0, usb_regs);
+    fails(NULL, 0, evt_regs);
+    fails(NULL, 0, pipe_regs);
+    fails(&PIPE(PIPEHANDLER_AON_GEN), PIPEHANDLER_AON_GEN_DWC3_RESET_N, NULL);
+
+    /* USB2EVT_UTMI_CNT reading all ones aborts before USBCTL_RUN and DWC3 release. */
+    stage2();
+    assert(!apple_usb2_assert(&rst));
+    EVT(USB2EVT_UTMI_CNT) = ~0U;
+    sig_init_count = 0;
+    default_seen = evt_status_read = false;
+    USB(USB2PHY_SIG) = 0x01c10000;
+    assert(apple_usb2_deassert(&rst) == -EIO);
+    assert(!starts);
+
+    /* A DWC3 or USB2 PHY that cannot be stopped returns -EIO. */
+    stage2();
+    stuck = &PIPE(PIPEHANDLER_AON_GEN);
+    stuck_bits = PIPEHANDLER_AON_GEN_DWC3_RESET_N;
+    assert(apple_usb2_assert(&rst) == -EIO);
+
+    stage2();
+    stuck = &USB(USB2PHY_CTL);
+    stuck_bits = USB2PHY_CTL_SIDDQ;
+    assert(apple_usb2_assert(&rst) == -EIO);
+
+    stage2();
+    gone = usb_regs;
+    assert(apple_usb2_assert(&rst) == -EIO);
+
+    stage2();
+    assert(!apple_usb2_assert(&rst));
+    tunable_error = -EINVAL;
+    sig_init_count = 0;
+    default_seen = evt_status_read = false;
+    USB(USB2PHY_SIG) = 0x01c10000;
+    assert(apple_usb2_deassert(&rst) == -EINVAL && !starts);
+}
+''')
+
+
+def test_apple_usb2_match(tmp_path):
+    """The M3 Ultra's PHY lists the T6040 one too and must stay unbound."""
+    src = (Path(__file__).resolve().parents[3] / 'drivers/phy/phy-apple-atc.c').read_text()
+    start = src.index('static int apple_usb2_bind(')
+    run_c(tmp_path, r'''
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+struct udevice { const char *compat[3]; };
+static int device_is_compatible(struct udevice *dev, const char *name)
+{
+    for (int i = 0; dev->compat[i]; i++)
+        if (!strcmp(dev->compat[i], name))
+            return 1;
+    return 0;
+}
+''' + src[start:src.index('\n}', start) + 2] + r'''
+int main(void)
+{
+    struct udevice ultra = { { "apple,t6032-atcphy", "apple,t6040-atcphy" } };
+    struct udevice pro = { { "apple,t6040-atcphy" } };
+    struct udevice air = { { "apple,t8132-atcphy" } };
+
+    assert(apple_usb2_bind(&ultra) == -ENODEV);
+    assert(!apple_usb2_bind(&pro) && !apple_usb2_bind(&air));
+}
+''')
 
 
 def test_apple_usb2_dma(tmp_path):
@@ -104,13 +346,15 @@ def test_apple_usb2_dma(tmp_path):
 
 struct udevice {
     struct udevice *iommu;
-    bool bypass;
+    int num_iommus;
+    bool bypass, t6040;
 };
 struct ofnode_phandle_args { struct udevice *node; };
 static struct udevice dart0, dart1;
 static int num_streams;
 #define dev_count_phandle_with_args(...) num_streams
 #define dev_err(...) ((void)0)
+#define device_is_compatible(dev, name) ((dev)->t6040)
 #define apple_dart_is_bypass(dart) ((dart)->bypass)
 #define uclass_get_device_by_ofnode(id, node, out) (*(out) = (node), 0)
 #define dev_read_phandle_with_args(d, p, c, n, i, out) \
@@ -133,11 +377,19 @@ int main(void)
     assert(!apple_xhci_check_dma(&host));
 
     host.iommu = &dart1;
+    host.num_iommus = 2;
     for (int mask = 0; mask < 4; mask++) {
         dart0.bypass = mask & 1;
         dart1.bypass = mask & 2;
         assert(apple_xhci_check_dma(&host) == (mask == 3 ? 0 : -EOPNOTSUPP));
     }
+    /* T6040: translating DARTs do, when the DMA layer maps through both. */
+    dart0.bypass = dart1.bypass = false;
+    host.t6040 = true;
+    host.num_iommus = 1;
+    assert(apple_xhci_check_dma(&host) == -EOPNOTSUPP);
+    host.num_iommus = 2;
+    assert(!apple_xhci_check_dma(&host));
     host.iommu = 0;
     assert(apple_xhci_check_dma(&host) == -EINVAL);
 }
@@ -173,13 +425,19 @@ struct udevice { struct apple_xhci_plat plat; struct xhci_ctrl ctrl; };
 #define dev_get_plat(dev) (&(dev)->plat)
 #define dev_get_priv(dev) (&(dev)->ctrl)
 #define dev_warn(...) ((void)0)
+#define dev_err(...) ((void)0)
 #define debug(...) ((void)0)
 #define STS_EINT 8
 #define ER_IRQ_DISABLE(val) ((val) & ~2U)
 static int stop_error, assert_error, phy_error, free_error;
 static char trace[32];
 static void record(char event) { trace[strlen(trace)] = event; }
-static int xhci_reset(struct regs *regs) { record('S'); return stop_error; }
+static int xhci_reset(struct regs *regs)
+{
+    assert(regs);
+    record('S');
+    return stop_error;
+}
 static u32 xhci_readl(u32 *reg) { record('R'); return *reg; }
 static void xhci_writel(u32 *reg, u32 val) { record('W'); *reg = val; }
 static int reset_assert(int *rst) { record('A'); return assert_error; }
@@ -193,7 +451,7 @@ static int reset_release_all(int *rst, int n)
 static void xhci_cleanup(struct xhci_ctrl *ctrl)
 {
     record('C');
-    ctrl->dcbaa = NULL;
+    memset(ctrl, 0, sizeof(*ctrl));
 }
 static int dwc3_shutdown_phy(struct udevice *dev, int *phys)
 {
@@ -211,6 +469,7 @@ static int recovery_error;
 static bool rings_mapped;
 #define apple_xhci_check_port(dev) 0
 #define apple_xhci_check_dma(dev) 0
+#define apple_xhci_wake_port(dev) record('H')
 #define dev_read_addr_size_name_ptr(dev, name, size) (*(size) = sizeof(caps), &caps)
 #define IS_ALIGNED(addr, align) (!((addr) % (align)))
 #define reset_get_by_index(dev, i, rst) 0
@@ -247,8 +506,8 @@ static void failed_probe(bool mapped, int reset, const char *events)
     assert(dev.ctrl.dcbaa == (mapped && reset ? &caps : NULL));
 }
 
-static void check(int stop, int reset, int phy, int release, int result,
-                  const char *events)
+/* As dm_remove_devices_active(): a device that failed to remove is removed again. */
+static void check(int stop, int reset, int phy, int release, const char *events)
 {
     struct regs regs = {0};
     struct udevice dev = { .ctrl = { &regs, &regs } };
@@ -258,26 +517,29 @@ static void check(int stop, int reset, int phy, int release, int result,
     assert_error = reset;
     phy_error = phy;
     free_error = release;
-    assert(apple_xhci_remove(&dev) == result);
+    for (int pass = 0; pass < 2; pass++)
+        if (!apple_xhci_remove(&dev))
+            break;
     assert(!strcmp(trace, events));
 }
 
 int main(void)
 {
-    /* Assert reset, read caps, fail registration, stop PHY and assert
+    /* Wake the port controller, assert reset, read caps, fail registration, stop PHY and assert
      * reset again. Only reclaim live rings if that second reset worked.
      */
-    failed_probe(true, 0, "ARXPACF");
-    failed_probe(true, -EIO, "ARXPAF");
-    failed_probe(false, 0, "ARXPAF");
-    failed_probe(false, -EIO, "ARXPAF");
-    check(0, 0, 0, 0, 0, "SRWRWCPAF");
-    check(-EBUSY, 0, 0, 0, 0, "SACPF");
-    check(-ETIMEDOUT, 0, 0, 0, 0, "SACPF");
-    check(-EBUSY, -EIO, 0, 0, -EIO, "SA");
-    check(-EBUSY, 0, 0, -EIO, -EIO, "SACPF");
-    check(-EBUSY, 0, -EINVAL, -EIO, -EINVAL, "SACPF");
-    check(0, -EIO, 0, 0, -EIO, "SRWRWCPA");
+    failed_probe(true, 0, "HARXPACF");
+    failed_probe(true, -EIO, "HARXPAF");
+    failed_probe(false, 0, "HARXPAF");
+    failed_probe(false, -EIO, "HARXPAF");
+    check(0, 0, 0, 0, "SRWRWCPAF");
+    check(-EBUSY, 0, 0, 0, "SACPF");
+    check(-ETIMEDOUT, 0, 0, 0, "SACPF");
+    /* Whatever fails, one pass is all: the next would find no rings. */
+    check(-EBUSY, -EIO, 0, 0, "SAF");
+    check(-EBUSY, 0, 0, -EIO, "SACPF");
+    check(-EBUSY, 0, -EINVAL, -EIO, "SACPF");
+    check(0, -EIO, 0, 0, "SRWRWCPA");
     return 0;
 }
 '''

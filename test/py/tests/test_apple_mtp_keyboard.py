@@ -241,6 +241,21 @@ int main(void) {
         .irq_base=irq,.local=local,.pkt=malloc(16),.init_data=malloc(16)};
     dev.priv=&broken;pending_bytes=4;unsigned before=stalled_reads;
     assert(!apple_mtp_kbd_handoff(&dev)&&stalled_reads==before);
+    /* Non-J713 live MTP (e.g. J700): partial header must not spin forever. */
+    broken=(struct apple_mtp_kbd_priv){.j713=false,.announce=true,.helper=NULL,
+        .irq_base=irq,.local=local,.rmt=remote,.init_size=8,
+        .pkt=malloc(16),.init_data=calloc(1,16)};
+    memcpy(broken.init_data,"J700TEST",8);
+    dev.priv=&broken;pending_bytes=4;replay_size=0;remote_space=2048;before=stalled_reads;
+    assert(!apple_mtp_kbd_handoff(&dev)&&stalled_reads>before&&replay_size==8);
+    assert(!memcmp(replay,"J700TEST",8));
+    /* Non-J713 replay must time out instead of overflowing a full remote FIFO. */
+    broken=(struct apple_mtp_kbd_priv){.j713=false,.announce=true,.helper=NULL,
+        .irq_base=irq,.local=local,.rmt=remote,.init_size=8,
+        .pkt=malloc(16),.init_data=calloc(1,16)};
+    dev.priv=&broken;pending_bytes=0;replay_size=0;remote_space=4;
+    assert(!apple_mtp_kbd_handoff(&dev)&&replay_size==0);
+    remote_space=2048;
     return 0;
 }
 '''

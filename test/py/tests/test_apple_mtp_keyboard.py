@@ -340,3 +340,85 @@ int main(void) {
                     '-fsanitize=undefined', '-fno-sanitize-recover=all',
                     str(c), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_t602x_probe_guard_allows_only_13_5_firmware(tmp_path):
+    """T6020 and T6021 are allowed in U-Boot only on 13.5 OS firmware."""
+    root = Path(__file__).resolve().parents[3]
+    text = (root / 'drivers/input/apple_mtp_kbd.c').read_text()
+    unit = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+typedef int ofnode;
+static const char *machine_compat;
+static bool chosen_valid;
+static const char *aurora_fw, *asahi_fw;
+static bool of_machine_is_compatible(const char *compat) {
+    return machine_compat && !strcmp(machine_compat, compat);
+}
+static ofnode ofnode_path(const char *path) {
+    assert(!strcmp(path, "/chosen"));
+    return chosen_valid ? 1 : -1;
+}
+static bool ofnode_valid(ofnode node) {
+    return node > 0;
+}
+static const char *ofnode_read_string(ofnode node, const char *prop) {
+    assert(node == 1);
+    if (!strcmp(prop, "aurora,os-fw-version"))
+        return aurora_fw;
+    if (!strcmp(prop, "asahi,os-fw-version"))
+        return asahi_fw;
+    assert(false);
+    return NULL;
+}
+''' + function(text, 'apple_mtp_kbd_t602x_blocked') + r'''
+int main(void) {
+    static const char *const t602x[] = { "apple,t6020", "apple,t6021" };
+    for (size_t i = 0; i < sizeof(t602x) / sizeof(t602x[0]); i++) {
+        machine_compat = t602x[i];
+
+        /* Missing /chosen fails closed without dereferencing an invalid node. */
+        chosen_valid = false; aurora_fw = "13.5"; asahi_fw = "13.5";
+        assert(apple_mtp_kbd_t602x_blocked());
+
+        chosen_valid = true;
+        aurora_fw = NULL; asahi_fw = NULL;
+        assert(apple_mtp_kbd_t602x_blocked());
+
+        aurora_fw = ""; asahi_fw = "13.5";
+        assert(apple_mtp_kbd_t602x_blocked());
+
+        aurora_fw = "13.5"; asahi_fw = NULL;
+        assert(!apple_mtp_kbd_t602x_blocked());
+
+        aurora_fw = "27.2"; asahi_fw = "13.5";
+        assert(apple_mtp_kbd_t602x_blocked());
+
+        aurora_fw = NULL; asahi_fw = "13.5";
+        assert(!apple_mtp_kbd_t602x_blocked());
+
+        aurora_fw = NULL; asahi_fw = "27.2";
+        assert(apple_mtp_kbd_t602x_blocked());
+
+        aurora_fw = "13.5.1"; asahi_fw = NULL;
+        assert(apple_mtp_kbd_t602x_blocked());
+    }
+
+    /* Unrelated SoCs are never blocked by the T6020/T6021 guard. */
+    machine_compat = "apple,t8112";
+    chosen_valid = false; aurora_fw = NULL; asahi_fw = NULL;
+    assert(!apple_mtp_kbd_t602x_blocked());
+    chosen_valid = true; aurora_fw = "27.2"; asahi_fw = NULL;
+    assert(!apple_mtp_kbd_t602x_blocked());
+    return 0;
+}
+'''
+    c, binary = tmp_path / 't602x.c', tmp_path / 't602x'
+    c.write_text(unit)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    str(c), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

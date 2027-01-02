@@ -1495,7 +1495,7 @@ void enable_caches(void)
 
 u64 get_page_table_size(void)
 {
-	return SZ_256K;
+	return SZ_2M;
 }
 
 /*

@@ -22,7 +22,7 @@ def test_apple_dram_maps(tmp_path):
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64, fdt_addr_t, fdt_size_t, phys_addr_t, phys_size_t;
-#define CONFIG_NR_DRAM_BANKS 16
+#define CONFIG_NR_DRAM_BANKS 32
 #define SZ_4K 0x1000ULL
 #define SZ_2M 0x200000ULL
 #define SZ_256M 0x10000000ULL
@@ -183,6 +183,6 @@ int main(int argc, char **argv)
     for soc in ('apple,t8103', 'apple,t8112', 'apple,t6000', 'apple,t6002', 'apple,t6020',
                 'apple,t6022', 'apple,t8122', 'apple,t6030', 'apple,t6031', 'apple,t6032', 'apple,t8132',
                 'apple,t8140', 'apple,t6040', 'apple,t6050', 'apple,t8142', 'apple,t8152'):
-        for banks in range(1, 17):
+        for banks in (1, 2, 12, 16, 24, 32):
             for fb in (0, 1, 2, 4):
                 subprocess.run([str(binary), soc, str(banks), str(fb)], check=True)

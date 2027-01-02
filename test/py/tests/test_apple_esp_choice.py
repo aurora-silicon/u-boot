@@ -16,6 +16,7 @@ HARNESS = r'''
 #define MAX_SEARCH_PARTITIONS 128
 #define PART_EFI_SYSTEM_PARTITION (1 << 2)
 #define UCLASS_NVME 1
+#define UCLASS_INVALID -1
 typedef int ofnode;
 #define CONFIG_NVME_APPLE 1
 #define IS_ENABLED(option) (option)
@@ -25,7 +26,10 @@ static const struct driver apple_nvme, other_nvme;
 struct udevice { const struct driver *driver; };
 struct blk_desc { struct udevice *bdev; };
 struct disk_partition { char uuid[UUID_STR_LEN + 1]; int bootable; };
-static struct { int uclass_id, devnum, part; } efi_system_partition;
+/* As the EFI disk probe leaves it: the first ESP it found. */
+static struct { int uclass_id, devnum, part; } efi_system_partition = {
+	UCLASS_NVME, 0, 1
+};
 
 /* Test disk: argv[2..] are "uuid:flags", E = ESP, R = readable,
  * L = EFI/BOOT/BOOTAA64.EFI, V = vendorfw/firmware.cpio,
@@ -33,7 +37,9 @@ static struct { int uclass_id, devnum, part; } efi_system_partition;
 static int nparts;
 static char *pid[16], *pflags[16];
 static const char *named, *legacy;
+static bool enforced;
 static int cur;
+static int others_read;	/* partitions read other than the named ESP */
 static struct udevice nvme = { .driver = DM_DRIVER_GET(apple_nvme) };
 static struct blk_desc disk = { .bdev = &nvme };
 
@@ -71,7 +77,14 @@ static int part_get_info(struct blk_desc *d, int p, struct disk_partition *info)
 	return 0;
 }
 static int fs_set_blk_dev_with_part(struct blk_desc *d, int p)
-{ cur = has(p, 'R') ? p : 0; return cur ? 0 : -1; }
+{
+	const char *want = named ? named : legacy;
+
+	if (!want || strcasecmp(want, pid[p - 1]))
+		others_read++;
+	cur = has(p, 'R') ? p : 0;
+	return cur ? 0 : -1;
+}
 static void fs_close(void) { cur = 0; }
 static int fs_exists(const char *path)
 {
@@ -89,20 +102,32 @@ static int fs_exists(const char *path)
 	return 0;
 }
 ''' + '@PRODUCTION@' + r'''
+static bool apple_boot_enforced(void) { return enforced; }
+
 int main(int argc, char **argv)
 {
 	const char *devpart;
 
-	if (!strcmp(argv[1], "--other-nvme")) {
-		nvme.driver = DM_DRIVER_GET(other_nvme);
-		argc--;
-		argv++;
+	while (argc > 1 && argv[1][0] == '-' && argv[1][1] == '-') {
+		if (!strcmp(argv[1], "--other-nvme")) {
+			nvme.driver = DM_DRIVER_GET(other_nvme);
+			argc--;
+			argv++;
+		} else if (!strcmp(argv[1], "--enforced")) {
+			enforced = true;
+			argc--;
+			argv++;
+		} else if (!strcmp(argv[1], "--legacy") && argc > 2) {
+			legacy = argv[2];
+			argc -= 2;
+			argv += 2;
+		} else {
+			fprintf(stderr, "unknown option %s\n", argv[1]);
+			return 2;
+		}
 	}
-	if (!strcmp(argv[1], "--legacy")) {
-		legacy = argv[2];
-		argc -= 2;
-		argv += 2;
-	}
+	if (argc < 2)
+		return 2;
 	named = strcmp(argv[1], "-") ? argv[1] : NULL;
 	for (nparts = 0; nparts + 2 < argc; nparts++) {
 		pid[nparts] = argv[nparts + 2];
@@ -110,6 +135,15 @@ int main(int argc, char **argv)
 		*pflags[nparts]++ = '\0';
 	}
 	devpart = asahi_esp_devpart();
+	if (enforced) {
+		char efi[16] = "-";
+
+		if (efi_system_partition.uclass_id != UCLASS_INVALID)
+			snprintf(efi, sizeof(efi), "%x:%x",
+				 efi_system_partition.devnum,
+				 efi_system_partition.part);
+		printf("ENFORCED efi=%s others_read=%d\n", efi, others_read);
+	}
 	printf("RESULT devpart=%s moved=%d uuid=%s\n", devpart[0] ? devpart : "-",
 	       asahi_esp_moved, asahi_esp_moved ? asahi_esp_uuid : "-");
 	return 0;
@@ -235,3 +269,56 @@ def test_chosen_esp_precedence(esp_binary, aurora, legacy, expected):
                           f'{OS_B}:ERLV'], check=True,
                          capture_output=True, text=True).stdout
     assert out.splitlines()[-1] == f'RESULT devpart={expected} moved=0 uuid=-', out
+
+
+ENFORCED_CASES = [
+    # Under an enforcing chain, the named ESP still boots when present.
+    ('named-loader', OS_A, [f'{OS_A}:ERLV', f'{ROOT}:R'], '0:1'),
+    ('named-loader-side-by-side', OS_B, [f'{OS_A}:ERLV', f'{OS_B}:ERLV'], '0:2'),
+    ('named-no-loader', OS_A, [f'{OS_A}:ERV', f'{OS_B}:ERLV'], '0:1'),
+    # A stub or cleared named ESP never moves to another ESP or rewrites /chosen.
+    ('j616s-stub-no-move', STUB, [f'{STUB}:ER', f'{OS_A}:ERLV', f'{ROOT}:R'], '0:1'),
+    ('stub-two-installs', STUB, [f'{STUB}:ER', f'{OS_A}:ERLV', f'{OS_B}:ERLV'], '0:1'),
+    ('named-absent-one', GONE, [f'{STUB}:ER', f'{OS_A}:ERLV'], '-'),
+    ('named-unreadable-one', OS_A, [f'{OS_A}:ELV', f'{OS_B}:ERLV'], '0:1'),
+    # No ESP named in /chosen: refuse to guess any ESP under enforcement.
+    ('none-named-one-refused', '-', [f'{STUB}:ER', f'{OS_A}:ERLV'], '-'),
+    ('none-named-single-esp-refused', '-', [f'{OS_A}:ERV', f'{ROOT}:R'], '-'),
+    ('named-upper-case', OS_B.upper(), [f'{OS_A}:ERLV', f'{OS_B}:ERLV'], '0:2'),
+]
+
+
+@pytest.mark.parametrize('name,named,parts,devpart', ENFORCED_CASES,
+                         ids=[c[0] for c in ENFORCED_CASES])
+def test_apple_esp_choice_enforced(esp_binary, name, named, parts, devpart):
+    out = subprocess.run([str(esp_binary), '--enforced', named] + parts,
+                         check=True, capture_output=True, text=True).stdout
+    result = out.splitlines()[-1]
+    assert result == f'RESULT devpart={devpart} moved=0 uuid=-', out
+    assert 'telling the OS' not in out, out
+    # EFI sees the same ESP or none, and no other ESP's file system is read.
+    assert f'ENFORCED efi={devpart} others_read=0\n' in out, out
+
+
+@pytest.mark.parametrize('aurora,legacy,expected', [
+    (OS_B, OS_A, '0:2'),
+    (GONE, OS_B, '-'),
+    ('bad', OS_B, '-'),
+    ('z' + OS_A[1:], OS_B, '-'),
+    ('-', OS_B, '0:2'),
+])
+def test_chosen_esp_precedence_enforced(esp_binary, aurora, legacy, expected):
+    out = subprocess.run([str(esp_binary), '--enforced', '--legacy', legacy,
+                          aurora,
+                          f'{aurora if aurora.startswith("z") else OS_A}:ERLV',
+                          f'{OS_B}:ERLV'], check=True,
+                         capture_output=True, text=True).stdout
+    assert out.splitlines()[-1] == f'RESULT devpart={expected} moved=0 uuid=-', out
+
+
+def test_legacy_stub_does_not_move_when_enforced(esp_binary):
+    out = subprocess.run([str(esp_binary), '--enforced', '--legacy', STUB, '-',
+                          f'{STUB}:ER', f'{OS_A}:ERLV'], check=True,
+                         capture_output=True, text=True).stdout
+    assert out.splitlines()[-1] == 'RESULT devpart=0:1 moved=0 uuid=-', out
+    assert 'telling the OS' not in out, out

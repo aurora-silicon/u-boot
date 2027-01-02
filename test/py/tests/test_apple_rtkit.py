@@ -61,8 +61,12 @@ typedef int (*apple_rtkit_shmem_setup)(void *cookie,
 typedef void (*apple_rtkit_shmem_destroy)(void *cookie,
 					  struct apple_rtkit_buffer *buf);
 
+struct udevice {
+	const char *name;
+};
+
 struct mbox_chan {
-	int dummy;
+	struct udevice *dev;
 };
 
 static struct apple_mbox_msg rx_queue[32];
@@ -225,7 +229,8 @@ static void test_inverted_hello_version_range(void)
 
 static void test_t6050_sys_ep_mask(void)
 {
-	struct mbox_chan chan = { 0 };
+	struct udevice dev = { .name = "mailbox" };
+	struct mbox_chan chan = { .dev = &dev };
 	struct apple_rtkit *rtk = apple_rtkit_init(&chan, NULL, NULL, NULL);
 
 	assert(rtk);
@@ -256,6 +261,54 @@ static void test_t6050_sys_ep_mask(void)
 	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[3].msg0) == APPLE_RTKIT_EP_CRASHLOG);
 	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[4].msg0) == APPLE_RTKIT_EP_IOREPORT);
 	assert(FIELD_GET(APPLE_RTKIT_MGMT_STARTEP_EP, tx_log[5].msg0) == APPLE_RTKIT_EP_OSLOG);
+
+	machine_compat = NULL;
+	apple_rtkit_free(rtk);
+}
+
+static void test_boot_ap_deadline(void)
+{
+	struct udevice dev = { .name = "mailbox" };
+	struct mbox_chan chan = { .dev = &dev };
+	struct apple_rtkit *rtk = apple_rtkit_init(&chan, NULL, NULL, NULL);
+	u64 ap = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE);
+
+	assert(rtk);
+	machine_compat = "apple,t8152";
+	reset_mbox();
+	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_epmap(0, 1, true), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+	/* Four debug messages must not cut short the AP wait. */
+	for (int i = 0; i < 4; i++)
+		push_rx(0, APPLE_RTKIT_EP_DEBUG);
+	push_rx(ap | APPLE_RTKIT_PWR_STATE_ON, APPLE_RTKIT_EP_MGMT);
+	rx_delay[rx_count - 1] = 150000;
+	assert(!apple_rtkit_boot(rtk));
+	assert(rx_pos == rx_count && now_us == 150000);
+
+	/* Traffic must not extend the budget. A silent AP still needs quiescing. */
+	reset_mbox();
+	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_epmap(0, 1, true), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+	push_rx(0, APPLE_RTKIT_EP_DEBUG);
+	rx_delay[rx_count - 1] = 30000;
+	assert(!apple_rtkit_boot(rtk));
+	assert(now_us == 200000);
+	reset_mbox();
+	push_rx(ap | APPLE_RTKIT_PWR_STATE_QUIESCED, APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_SLEEP), APPLE_RTKIT_EP_MGMT);
+	assert(!apple_rtkit_shutdown(rtk, APPLE_RTKIT_PWR_STATE_SLEEP));
+	assert(tx_count == 2 && tx_log[0].msg0 == (ap | APPLE_RTKIT_PWR_STATE_QUIESCED));
+
+	/* Protocol errors still fail boot. */
+	reset_mbox();
+	push_rx(mgmt_hello(11, 12), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_epmap(0, 1, true), APPLE_RTKIT_EP_MGMT);
+	push_rx(mgmt_iop_ack(APPLE_RTKIT_PWR_STATE_ON), APPLE_RTKIT_EP_MGMT);
+	push_rx(0, 32);
+	assert(apple_rtkit_boot(rtk) == -EINVAL);
 
 	machine_compat = NULL;
 	apple_rtkit_free(rtk);
@@ -341,6 +394,7 @@ int main(void)
 	test_epmap_overflow_and_duplicate_base();
 	test_inverted_hello_version_range();
 	test_t6050_sys_ep_mask();
+	test_boot_ap_deadline();
 	test_sleep_deadline();
 	test_free_null();
 	printf("PASS\n");

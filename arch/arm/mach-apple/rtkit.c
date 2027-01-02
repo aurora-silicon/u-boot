@@ -67,6 +67,8 @@
 
 #define TIMEOUT_1SEC_US 1000000
 #define APPLE_RTKIT_PWR_TIMEOUT_US (5 * TIMEOUT_1SEC_US)
+/* Preserve the boot AP wait budget of four 50 ms polls. */
+#define APPLE_RTKIT_BOOT_AP_TIMEOUT_US 200000
 
 struct apple_rtkit {
 	struct mbox_chan *chan;
@@ -397,17 +399,17 @@ static int apple_rtkit_boot_t6050(struct apple_rtkit *rtk, const int *endpoints,
 	if (ret < 0)
 		return ret;
 
-	for (i = 0; i < 4 && rtk->ap_pwr != APPLE_RTKIT_PWR_STATE_ON; i++) {
-		ret = apple_rtkit_poll(rtk, 50000);
-		if (ret == -ETIMEDOUT)
-			continue;
-		if (ret < 0)
-			return ret;
-	}
+	ret = apple_rtkit_wait_pwr(rtk, &rtk->ap_pwr,
+				   APPLE_RTKIT_PWR_STATE_ON,
+				   APPLE_RTKIT_BOOT_AP_TIMEOUT_US);
+	if (ret != -ETIMEDOUT)
+		return ret;
+
 	/*
 	 * Firmware that enters AP power ON without sending an acknowledgment
 	 * still expects AP power to be quiesced on shutdown.
 	 */
+	printf("%s: AP power ON not acknowledged, continuing\n", rtk->chan->dev->name);
 	rtk->ap_pwr = APPLE_RTKIT_PWR_STATE_ON;
 
 	return 0;

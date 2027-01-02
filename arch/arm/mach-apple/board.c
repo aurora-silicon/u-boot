@@ -1518,18 +1518,30 @@ u64 get_page_table_size(void)
  *
  * Only when no ESP is named at all (an older boot loader) does U-Boot
  * pick one itself, and only if exactly one ESP could be meant.
+ *
+ * Under Aura's enforce policy (apple_boot_enforced()), none of those
+ * fallbacks apply: U-Boot uses only the named ESP, never moves from a stub
+ * ESP to another ESP or rewrites /chosen, and never guesses an ESP when
+ * none is named.  asahi,efi-system-partition still names the ESP when
+ * aurora,efi-system-partition is absent, but never replaces one that is
+ * present and is malformed or not on the disk.
  */
 #define ASAHI_EFI_LOADER	"EFI/BOOT/BOOTAA64.EFI"
 #define ASAHI_VENDORFW		"vendorfw/firmware.cpio"
 /* Written by the Aurora installer to every ESP it creates for an install. */
 #define AURORA_INSTALL_IDS	"aurora/install-ids"
 
-static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
+static bool apple_boot_enforced(void);
+
+static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop,
+					    bool *present)
 {
 	const char *uuid;
 	int len;
 
 	uuid = ofnode_get_property(node, prop, &len);
+	if (present)
+		*present = uuid != NULL;
 	if (!uuid || len <= UUID_STR_LEN || !memchr(uuid, '\0', len))
 		return NULL;
 	if (!uuid_str_valid(uuid))
@@ -1538,22 +1550,26 @@ static const char *aurora_chosen_valid_uuid(ofnode node, const char *prop)
 }
 
 static void aurora_chosen_esp_uuids(const char **aurora_uuid,
-				    const char **legacy_uuid)
+				    const char **legacy_uuid,
+				    bool *aurora_present)
 {
 	ofnode node;
 
 	*aurora_uuid = NULL;
 	*legacy_uuid = NULL;
+	*aurora_present = false;
 
 	node = ofnode_path("/chosen");
 	if (!ofnode_valid(node))
 		return;
 
 	*aurora_uuid = aurora_chosen_valid_uuid(node,
-						"aurora,efi-system-partition");
+						"aurora,efi-system-partition",
+						aurora_present);
 	/* LEGACY-ASAHI(2027-02-28): accept asahi, fallback during transition */
 	*legacy_uuid = aurora_chosen_valid_uuid(node,
-						"asahi,efi-system-partition");
+						"asahi,efi-system-partition",
+						NULL);
 }
 
 static bool aurora_esp_uuid_on_nvme(const char *uuid)
@@ -1592,6 +1608,7 @@ static bool aurora_esp_uuid_on_nvme(const char *uuid)
 /* What one disk holds, as seen by asahi_esp_devpart(). */
 struct asahi_esp_scan {
 	bool asked;		/* the boot loader named an ESP */
+	bool enforced;		/* Aura enforce policy: no fallback or guessing */
 	int named;		/* ESP with the named UUID, or 0 */
 	bool named_readable;	/* U-Boot can read its file system */
 	bool named_owned;	/* it holds an EFI loader, vendorfw/ or install IDs */
@@ -1613,13 +1630,14 @@ static enum asahi_esp_choice asahi_esp_choose(const struct asahi_esp_scan *scan)
 	if (scan->named && scan->named_readable && scan->named_owned)
 		return ASAHI_ESP_NAMED;
 	/* A Stage 2-only stub ESP beside its installation's own ESP. */
-	if (scan->named && scan->named_readable && scan->others == 1)
+	if (!scan->enforced && scan->named && scan->named_readable &&
+	    scan->others == 1)
 		return ASAHI_ESP_OTHER;
 	/* Ours, even if it cannot start: fail on it, not on someone else's. */
 	if (scan->named)
 		return ASAHI_ESP_NAMED;
-	/* Named but not on this disk: never another installation's ESP. */
-	if (scan->asked)
+	/* Named but not on this disk, or enforcing without a named ESP. */
+	if (scan->asked || scan->enforced)
 		return ASAHI_ESP_NONE;
 	if (scan->others == 1)
 		return ASAHI_ESP_OTHER;
@@ -1662,6 +1680,8 @@ static char *asahi_esp_devpart(void)
 	const char *aurora_uuid = NULL;
 	const char *legacy_uuid = NULL;
 	const char *uuid = NULL;
+	bool aurora_present = false;
+	bool enforced;
 	int devnum, p, part;
 	char named_uuid[UUID_STR_LEN + 1];
 	char other_uuid[UUID_STR_LEN + 1];
@@ -1672,10 +1692,13 @@ static char *asahi_esp_devpart(void)
 	if (devpart[0])
 		return devpart;
 
-	aurora_chosen_esp_uuids(&aurora_uuid, &legacy_uuid);
+	aurora_chosen_esp_uuids(&aurora_uuid, &legacy_uuid, &aurora_present);
 
 	nvme_scan_namespace();
-	if (aurora_uuid && aurora_esp_uuid_on_nvme(aurora_uuid))
+	enforced = apple_boot_enforced();
+	if (enforced && aurora_present)
+		uuid = aurora_uuid;
+	else if (aurora_uuid && aurora_esp_uuid_on_nvme(aurora_uuid))
 		uuid = aurora_uuid;
 	else if (legacy_uuid && aurora_esp_uuid_on_nvme(legacy_uuid))
 		uuid = legacy_uuid;
@@ -1694,6 +1717,7 @@ static char *asahi_esp_devpart(void)
 
 		memset(&scan, 0, sizeof(scan));
 		scan.asked = uuid != NULL;
+		scan.enforced = enforced;
 		named_uuid[0] = other_uuid[0] = first_uuid[0] = '\0';
 		for (p = 1; p <= MAX_SEARCH_PARTITIONS; p++) {
 			if (part_get_info(nvme_blk, p, &info) < 0)
@@ -1719,6 +1743,9 @@ static char *asahi_esp_devpart(void)
 					asahi_esp_has(nvme_blk, p, AURORA_INSTALL_IDS);
 				continue;
 			}
+			/* Never used when enforcing, so do not read it. */
+			if (enforced)
+				continue;
 			if (asahi_esp_has(nvme_blk, p, ASAHI_EFI_LOADER)) {
 				if (!scan.other) {
 					scan.other = p;
@@ -1757,6 +1784,9 @@ static char *asahi_esp_devpart(void)
 			if (scan.asked && scan.first)
 				printf("ESP: the named ESP %.36s is not on NVMe disk %d; not using another installation's ESP\n",
 				       uuid, devnum);
+			else if (scan.enforced && scan.first)
+				printf("ESP: no valid ESP named on NVMe disk %d under enforce policy; not guessing an ESP\n",
+				       devnum);
 			break;
 		}
 
@@ -1769,6 +1799,9 @@ static char *asahi_esp_devpart(void)
 		efi_system_partition.uclass_id = UCLASS_NVME;
 		efi_system_partition.devnum = devnum;
 		efi_system_partition.part = part;
+	} else if (enforced) {
+		/* The EFI disk probe has set this to the first ESP it found. */
+		efi_system_partition.uclass_id = UCLASS_INVALID;
 	}
 
 	return devpart;

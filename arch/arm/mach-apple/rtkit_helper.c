@@ -705,7 +705,7 @@ static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob)
 }
 
 /* Failed optional input must not leave a completed-handoff claim behind. */
-static void rtkit_helper_fdt_disable_j713(struct udevice *dev, void *blob)
+static void rtkit_helper_fdt_disable(struct udevice *dev, void *blob)
 {
 	int node = rtkit_helper_fdt_node(blob, dev);
 	ofnode hid = apple_mtp_input(dev_ofnode(dev));
@@ -882,22 +882,25 @@ int apple_rtkit_helper_fdt_fixup(void *blob)
 				priv->published_fdt = blob;
 		}
 		free(scratch);
-		if (ret && rtkit_helper_inventory_handoff(dev))
+		/* An earlier tree already promises this running session to the OS. */
+		if (ret && was_published && rtkit_helper_inventory_handoff(dev))
 			panic("MTP handoff publication failed: %d", ret);
 		if (ret && was_published) {
 			/* The prior EFI table may still be selected after a later
 			 * candidate fixup fails. Its buffers/DART/session stay live. */
 			dev_warn(dev, "candidate handoff refused (%d); keeping prior RTKit session\n", ret);
 			if (rtkit_helper_j713_handoff(dev) && blob != priv->published_fdt) {
-				rtkit_helper_fdt_disable_j713(dev, blob);
+				rtkit_helper_fdt_disable(dev, blob);
 				/* Refuse this candidate so EFI keeps the prior table. */
 				return ret;
 			}
 		} else if (ret) {
 			dev_warn(dev, "no live OS handoff (%d); stopping RTKit at boot\n", ret);
-			if (rtkit_helper_j713_handoff(dev)) {
+			if (rtkit_helper_j713_handoff(dev) ||
+			    rtkit_helper_inventory_handoff(dev)) {
+				/* Without the input nodes the OS cannot start it again. */
 				rtkit_helper_stop(dev);
-				rtkit_helper_fdt_disable_j713(dev, blob);
+				rtkit_helper_fdt_disable(dev, blob);
 			} else {
 				apple_dart_release_bypass(priv->dart);
 			}

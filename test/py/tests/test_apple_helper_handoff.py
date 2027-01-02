@@ -196,6 +196,156 @@ int main(void)
     subprocess.run([str(binary)], check=True)
 
 
+def test_live_helper_without_keyboard_keeps_booting(tmp_path):
+    '''M2/M3 laptops: no handoff is published, so the boot goes on without it.'''
+    repo = Path(__file__).resolve().parents[3]
+    text = (repo / 'arch/arm/mach-apple/rtkit_helper.c').read_text()
+    start = text.index('static void rtkit_helper_fdt_disable')
+    production = text[start:text.index('static const struct udevice_id rtkit_helper_ids', start)]
+    harness = r'''
+#include <assert.h>
+#include <errno.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "libfdt.h"
+typedef uint64_t u64;
+typedef uint32_t u32;
+#define REG_CPU_CTRL 0x44
+#define REG_CPU_CTRL_RUN 0x10
+#define RTKIT_HELPER_MAX_BUFS 8
+#define RTKIT_HELPER_HANDOFF "mtp-live-v1"
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+struct udevice { const char *name; void *driver; };
+struct uclass { int unused; };
+struct rtkit_helper_buf { u64 dva; size_t size; };
+struct apple_rtkit_buffer { void *buffer; u64 dva; size_t size; bool is_mapped; int endpoint; };
+struct rtkit_helper_priv {
+ void *rtk, *asc;
+ struct udevice *dart;
+ int nbufs;
+ u32 dart_sid;
+ bool handoff_published, input_ready;
+ const void *published_fdt;
+ struct rtkit_helper_buf bufs[8];
+};
+static struct rtkit_helper_priv priv;
+static struct udevice dart = {.name = "dart"}, *active_dev;
+static char driver_tag;
+static int stops, releases, buffers_used;
+static jmp_buf panicked;
+static struct rtkit_helper_priv *dev_get_priv(struct udevice *dev) { return &priv; }
+static u32 readl(void *addr) { return REG_CPU_CTRL_RUN; }
+static int apple_dart_retain_bypass(struct udevice *d) { return 0; }
+static void apple_dart_release_bypass(struct udevice *d) { releases++; }
+static int apple_rtkit_get_buffers(void *rtk, struct apple_rtkit_buffer *b, size_t count)
+{
+ memset(b, 0, count * sizeof(*b));
+ return buffers_used;
+}
+static int rtkit_helper_fdt_node(void *blob, struct udevice *dev)
+{ return fdt_path_offset(blob, dev == &dart ? "/dart" : "/mtp"); }
+typedef int ofnode;
+static ofnode dev_ofnode(struct udevice *dev) { return 1; }
+static ofnode apple_mtp_input(ofnode helper) { return 2; }
+static bool ofnode_valid(ofnode node) { return node > 0; }
+static int ofnode_get_path(ofnode node, char *buf, int len) { strcpy(buf, "/fifo/input"); return 0; }
+#define UCLASS_MISC 1
+#define DM_DRIVER_GET(x) (&driver_tag)
+#define uclass_id_foreach_dev(id, dev, uc) for (dev = active_dev, uc = NULL; dev && !uc; dev = NULL)
+#define dev_warn(dev, ...) printf(__VA_ARGS__)
+#define debug(...) ((void)0)
+static bool device_active(struct udevice *dev) { return true; }
+static bool rtkit_helper_j713_handoff(struct udevice *dev) { return false; }
+static bool rtkit_helper_inventory_handoff(struct udevice *dev) { return true; }
+static bool rtkit_helper_uses_dram(struct udevice *dev) { return true; }
+static int rtkit_helper_fdt_publish_j713(struct udevice *dev, void *blob) { abort(); }
+static void __attribute__((noreturn)) panic(const char *fmt, ...) { longjmp(panicked, 1); }
+static void rtkit_helper_stop(struct udevice *dev)
+{ stops++; priv.rtk = NULL; priv.nbufs = 0; priv.input_ready = priv.handoff_published = false; }
+
+''' + production + r'''
+static void make_tree(char *blob, int size)
+{
+ assert(!fdt_create_empty_tree(blob, size));
+ assert(!fdt_setprop_u32(blob, 0, "#address-cells", 2));
+ assert(!fdt_setprop_u32(blob, 0, "#size-cells", 2));
+ assert(fdt_add_subnode(blob, 0, "mtp") >= 0);
+ assert(fdt_add_subnode(blob, 0, "dart") >= 0);
+ int fifo = fdt_add_subnode(blob, 0, "fifo");
+ assert(fdt_add_subnode(blob, fifo, "input") >= 0);
+ int resv = fdt_add_subnode(blob, 0, "reserved-memory");
+ assert(!fdt_setprop_u32(blob, resv, "#address-cells", 2));
+ assert(!fdt_setprop_u32(blob, resv, "#size-cells", 2));
+}
+
+static const char *prop(char *blob, const char *path, const char *name)
+{ return fdt_getprop(blob, fdt_path_offset(blob, path), name, NULL); }
+
+int main(void)
+{
+ struct udevice dev = {.name = "mtp", .driver = &driver_tag};
+ char blob[4096], bad[4096];
+
+ active_dev = &dev;
+ /* 0: ready. 1: no READY from the keyboard. 2: three buffers, not four. */
+ for (int fault = 0; fault < 3; fault++) {
+  make_tree(blob, sizeof(blob));
+  priv = (struct rtkit_helper_priv){.rtk = (void *)1, .asc = (void *)2, .dart = &dart,
+         .nbufs = 1, .input_ready = fault != 1, .bufs = {{0x9ffff0000ULL, 0x4000}}};
+  buffers_used = fault == 2 ? 3 : 4;
+  stops = releases = 0;
+  if (setjmp(panicked)) { fprintf(stderr, "fault %d: reset before GRUB\n", fault); return 1; }
+  assert(!apple_rtkit_helper_fdt_fixup(blob));
+  if (!fault) {
+   assert(!stops && priv.handoff_published);
+   assert(prop(blob, "/mtp", "apple,rtkit-handoff") && !prop(blob, "/mtp", "status"));
+   continue;
+  }
+  /* A second tree for the same boot gets the same treatment. */
+  for (int again = 0; again < 2; again++) {
+   assert(stops == again + 1 && !priv.handoff_published);
+   assert(!prop(blob, "/mtp", "apple,rtkit-handoff"));
+   assert(!prop(blob, "/mtp", "memory-region"));
+   assert(!prop(blob, "/dart", "apple,bypass-handoff-streams"));
+   assert(!strcmp(prop(blob, "/mtp", "status"), "disabled"));
+   assert(!strcmp(prop(blob, "/fifo/input", "status"), "disabled"));
+   assert(fdt_first_subnode(blob, fdt_path_offset(blob, "/reserved-memory")) < 0);
+   if (!again) {
+    make_tree(blob, sizeof(blob));
+    assert(!apple_rtkit_helper_fdt_fixup(blob));
+   }
+  }
+ }
+
+ /* A tree already promises the session: a bad second one must still stop the boot. */
+ make_tree(blob, sizeof(blob));
+ priv = (struct rtkit_helper_priv){.rtk = (void *)1, .asc = (void *)2, .dart = &dart,
+        .nbufs = 1, .input_ready = true, .bufs = {{0x9ffff0000ULL, 0x4000}}};
+ buffers_used = 4;
+ stops = 0;
+ if (setjmp(panicked))
+  return stops;
+ assert(!apple_rtkit_helper_fdt_fixup(blob) && priv.handoff_published);
+ make_tree(bad, sizeof(bad));
+ assert(!fdt_setprop_u32(bad, fdt_path_offset(bad, "/reserved-memory"), "#size-cells", 1));
+ apple_rtkit_helper_fdt_fixup(bad);
+ fprintf(stderr, "a bad tree after a published session was let through\n");
+ return 1;
+}
+'''
+    source = tmp_path / 'live.c'
+    source.write_text(harness)
+    binary = tmp_path / 'live'
+    libfdt = repo / 'scripts/dtc/libfdt'
+    sources = [libfdt / (n + '.c') for n in ('fdt', 'fdt_ro', 'fdt_rw', 'fdt_sw', 'fdt_wip', 'fdt_empty_tree', 'fdt_strerror', 'fdt_addresses')]
+    subprocess.run(['cc', '-D_GNU_SOURCE', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-format', '-I', str(libfdt), str(source), *map(str, sources), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 def test_helper_stops_dma_before_reclaiming(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     text = (repo / 'arch/arm/mach-apple/rtkit_helper.c').read_text()

@@ -15,6 +15,7 @@
 #include <linux/compiler.h>
 #include <linux/err.h>
 #include <asm/io.h>
+#include <linux/iopoll.h>
 #if !IS_ENABLED(CONFIG_ARCH_APPLE)
 #include <asm/arch/clk.h>
 #endif
@@ -42,6 +43,7 @@ enum {
 #define S5L_TX_FIFO_COUNT_SHIFT	4
 #define S5L_TX_FIFO_COUNT_MASK	(0xf << S5L_TX_FIFO_COUNT_SHIFT)
 #define S5L_TX_FIFO_FULL	BIT(9)
+#define APPLE_S5L_TX_TIMEOUT_US	100000
 
 #define S5P_RX_FIFO_COUNT_SHIFT	0
 #define S5P_RX_FIFO_COUNT_MASK	(0xff << S5P_RX_FIFO_COUNT_SHIFT)
@@ -61,6 +63,8 @@ struct s5p_serial_plat {
 	u32 tx_fifo_count_mask;
 	u32 rx_fifo_full;
 	u32 tx_fifo_full;
+	bool is_s5l;
+	bool tx_stalled;
 };
 
 /*
@@ -212,8 +216,22 @@ static int s5p_serial_putc(struct udevice *dev, const char ch)
 	struct s5p_serial_plat *plat = dev_get_plat(dev);
 	struct s5p_uart *const uart = plat->reg;
 
-	if (readl(&uart->ufstat) & plat->tx_fifo_full)
-		return -EAGAIN;
+	if (readl(&uart->ufstat) & plat->tx_fifo_full) {
+		u32 ufstat;
+
+		if (!plat->is_s5l)
+			return -EAGAIN;
+		if (plat->tx_stalled)
+			return -ETIMEDOUT;
+		if (readl_poll_timeout(&uart->ufstat, ufstat,
+				       !(ufstat & plat->tx_fifo_full),
+				       APPLE_S5L_TX_TIMEOUT_US)) {
+			plat->tx_stalled = true;
+			return -ETIMEDOUT;
+		}
+	}
+
+	plat->tx_stalled = false;
 
 	if (plat->reg_width == 4)
 		writel((u8)ch, &uart->utxh);
@@ -262,6 +280,7 @@ static int s5p_serial_of_to_plat(struct udevice *dev)
 	plat->port_id = dev_read_u8_default(dev, "id", dev_seq(dev));
 
 	if (port_type == PORT_S5L) {
+		plat->is_s5l = true;
 		plat->rx_fifo_count_shift = S5L_RX_FIFO_COUNT_SHIFT;
 		plat->rx_fifo_count_mask = S5L_RX_FIFO_COUNT_MASK;
 		plat->rx_fifo_full = S5L_RX_FIFO_FULL;

@@ -38,7 +38,8 @@ Boot), which starts ``EFI/BOOT/BOOTAA64.EFI`` from the ESP the boot loader
 names in ``/chosen/aurora,efi-system-partition`` (``fw_dev_part``) and, without
 Secure Boot, the ``/chosen`` fallback kernel from the same ESP. When nothing
 starts it prints ``AURORA_UBOOT_BOOT_FAIL`` and the rescue message and stops
-(Secure Boot builds without a prompt reset). A USB disk boots only on
+(Secure Boot builds without a prompt reset). ``aurora_show_text`` ends the
+quiet boot before that, so the message is on the display too. A USB disk boots only on
 request: ``run aurora_usb`` at the prompt.
 
 The boot policy variables are always the built-in ones. A saved
